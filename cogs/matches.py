@@ -171,9 +171,39 @@ class Matches(commands.Cog):
             logger.info(f"Match {match_id} already saved in DB. Skipping duplicate announcement.")
             return
 
-        # Fetch rank ONCE per tracked participant before fanning out across guilds
+        # Check for Riot ID name changes and fetch rank ONCE per tracked participant before fanning out across guilds
         for tp in tracked_participants:
             acc_info = tp["account_info"]
+            stats = tp["stats"]
+
+            new_game_name = stats.get("riotIdGameName")
+            new_tag_line = stats.get("riotIdTagline")
+            if not (new_game_name and new_tag_line):
+                riot_id_str = stats.get("riotId")
+                if riot_id_str and "#" in riot_id_str:
+                    new_game_name, new_tag_line = riot_id_str.split("#", 1)
+
+            if new_game_name and new_tag_line:
+                new_display = f"{new_game_name}#{new_tag_line}"
+                old_display = acc_info.get("display") or (
+                    f"{acc_info.get('game_name')}#{acc_info.get('tag_line')}"
+                    if acc_info.get("game_name") and acc_info.get("tag_line")
+                    else None
+                )
+                if old_display and old_display not in ("Unknown#", "Unknown#0000") and old_display != new_display:
+                    self.bot.dispatch(
+                        "league_name_change",
+                        tp["discord_id"],
+                        tp["puuid"],
+                        old_display,
+                        new_game_name,
+                        new_tag_line,
+                        new_display,
+                    )
+                acc_info["game_name"] = new_game_name
+                acc_info["tag_line"] = new_tag_line
+                acc_info["display"] = new_display
+
             platform = acc_info.get("platform")
             rank_result = await riot_client.get_rank(platform, tp["puuid"]) if platform else None
             if rank_result is not None:

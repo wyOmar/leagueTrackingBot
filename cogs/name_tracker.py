@@ -25,7 +25,7 @@ class NameTracker(commands.Cog):
         # We only want guilds that have an announcement channel AND have name changes turned on
         query = {
             "announcement_channel_id": {"$ne": None},
-            "announce_name_changes": True
+            "announce_name_changes": {"$ne": False}
         }
 
         guild_configs = await guilds_collection.find(query).to_list(length=None)
