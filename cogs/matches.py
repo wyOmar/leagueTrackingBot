@@ -15,13 +15,19 @@ from db import users
 from config import QUEUE_ID_MAP, PLATFORM_MAP, QUEUE_SOLO
 
 from utils.image_generator import make_grouped_champion_images
-from utils.helpers import format_rank_string
+from utils.helpers import (
+    compute_rank_change,
+    format_lp_delta,
+    format_rank_label,
+    format_rank_string,
+)
 
 logger = logging.getLogger("MatchesCog")
 
 ACTIVE_GAME_TTL_SECONDS = 3 * 60 * 60  # Evict stale active_games entries after 3 hours
 DISAPPEARED_GRACE_SECONDS = 12 * 60    # Evict cancelled/custom games 12m after disappearing from Spectator
 MAX_ANNOUNCED_CACHE = 2000
+MIN_STREAK_DISPLAY = 3
 
 REVERSE_PLATFORM_MAP = {v: k for k, v in PLATFORM_MAP.items()}
 ROLE_EMOJI_MAP = {
@@ -198,11 +204,16 @@ class Matches(commands.Cog):
         ).to_list(length=None)
 
         puuid_to_owner: dict[str, tuple[str, dict]] = {}
+        user_all_puuids: dict[str, list[str]] = {}
         for user in matched_users:
+            uid = str(user["_id"])
+            all_puuids: list[str] = []
             for acc in user.get("accounts", []):
                 acc_puuid = acc.get("puuid")
                 if acc_puuid:
                     puuid_to_owner[acc_puuid] = (user["_id"], dict(acc))
+                    all_puuids.append(acc_puuid)
+            user_all_puuids[uid] = all_puuids
 
         tracked_participants = []
         tracked_puuids = []
@@ -261,35 +272,65 @@ class Matches(commands.Cog):
                 acc_info["tag_line"] = new_tag_line
                 acc_info["display"] = new_display
 
-        # Only Ranked Solo/Duo (420) can change RANKED_SOLO_5x5 rank; fetch concurrently alongside guild configs
+        # Only Ranked Solo/Duo (420) updates RANKED_SOLO_5x5 rank and Solo/Duo streaks; fetch concurrently alongside guild configs
+        current_end_ts = parse_mongo_number(match_data["info"].get("gameEndTimestamp", 0))
+
         async def _fetch_rank_for(tp: dict):
             platform = tp["account_info"].get("platform")
             if queue_id != QUEUE_SOLO or not platform:
                 return None
             return await riot_client.get_rank(platform, tp["puuid"])
 
+        async def _fetch_streak_for(tp: dict):
+            if queue_id != QUEUE_SOLO:
+                return None
+            puuids = user_all_puuids.get(str(tp["discord_id"])) or [tp["puuid"]]
+            try:
+                return await db_matches.get_solo_streak(
+                    puuids,
+                    match_id,
+                    bool(tp["stats"].get("win")),
+                    current_end_ts=current_end_ts or None,
+                )
+            except Exception as e:
+                logger.warning(f"Failed to compute Solo/Duo streak for {tp['discord_id']}: {e}")
+                return None
+
         guild_configs_task = guilds_collection.find(
             {"announcement_channel_id": {"$ne": None}, "announced_queue_ids": queue_id},
             {"announcement_channel_id": 1},
         ).to_list(length=None)
 
-        rank_results, guild_configs = await asyncio.gather(
+        rank_results, streak_results, guild_configs = await asyncio.gather(
             asyncio.gather(*(_fetch_rank_for(tp) for tp in tracked_participants)),
+            asyncio.gather(*(_fetch_streak_for(tp) for tp in tracked_participants)),
             guild_configs_task,
         )
 
         rank_updates: list[tuple[str | int, str, str, int]] = []
-        for tp, rank_result in zip(tracked_participants, rank_results):
+        for tp, rank_result, streak_count in zip(tracked_participants, rank_results, streak_results):
             acc_info = tp["account_info"]
             old_rank = acc_info.get("last_rank", "Unranked")
             old_lp = int(acc_info.get("last_lp") or 0)
+            win = bool(tp["stats"].get("win"))
             if rank_result is not None:
                 rank_str, lp = rank_result
                 tp["rank"] = (rank_str, lp)
+                lp_delta, direction = compute_rank_change(old_rank, old_lp, rank_str, lp)
+                if direction == "promoted" and not win:
+                    direction = None
+                elif direction == "demoted" and win:
+                    direction = None
+                tp["lp_delta"] = lp_delta
+                tp["rank_change"] = direction
                 if rank_str != old_rank or lp != old_lp:
                     rank_updates.append((tp["discord_id"], tp["puuid"], rank_str, lp))
             else:
                 tp["rank"] = (old_rank, old_lp)
+                tp["lp_delta"] = None
+                tp["rank_change"] = None
+
+            tp["streak"] = streak_count if (streak_count is not None and streak_count >= MIN_STREAK_DISPLAY) else None
 
         if rank_updates:
             await users.bulk_update_account_ranks(rank_updates)
@@ -419,7 +460,20 @@ class Matches(commands.Cog):
         kills, deaths, assists = stats["kills"], stats["deaths"], stats["assists"]
 
         rank_str, lp = p["rank"]
-        formatted_rank = format_rank_string(rank_str, lp, emoji_map, include_lp_for_non_apex=True)
+        lp_delta = p.get("lp_delta")
+        rank_change = p.get("rank_change")
+        streak = p.get("streak")
+        win = bool(stats.get("win"))
+
+        formatted_rank = f"{format_rank_string(rank_str, lp, emoji_map, include_lp_for_non_apex=True)}{format_lp_delta(lp_delta)}"
+        extras = []
+        if rank_change == "promoted":
+            extras.append("Promoted! 🎉")
+        elif rank_change == "demoted":
+            extras.append("Demoted 😢")
+        if streak:
+            extras.append(f"🔥 {streak}W" if win else f"🥶 {streak}L")
+        extra_suffix = f" • {' • '.join(extras)}" if extras else ""
 
         region = acc_info.get("region", "na")
         gn = acc_info.get("game_name", "")
@@ -432,12 +486,12 @@ class Matches(commands.Cog):
 
         line_long = (
             f"{emoji_prefix}**{display_name}** {riot_name_long}\n"
-            f"└ `{kills}/{deaths}/{assists}` | {formatted_rank}"
+            f"└ `{kills}/{deaths}/{assists}` | {formatted_rank}{extra_suffix}"
         )
 
         line_short = (
             f"{emoji_prefix}**{display_name}** {riot_name_short}\n"
-            f"└ `{kills}/{deaths}/{assists}` | {formatted_rank}"
+            f"└ `{kills}/{deaths}/{assists}` | {formatted_rank}{extra_suffix}"
         )
 
         return line_long, line_short, display_name, image_data
@@ -497,7 +551,10 @@ class Matches(commands.Cog):
         emoji_map = getattr(self.bot, "app_emojis", {})
 
         rank_str, lp = p["rank"]
-        formatted_rank = format_rank_string(rank_str, lp, emoji_map, include_lp_for_non_apex=True)
+        lp_delta = p.get("lp_delta")
+        rank_change = p.get("rank_change")
+        streak = p.get("streak")
+        formatted_rank = f"{format_rank_string(rank_str, lp, emoji_map, include_lp_for_non_apex=True)}{format_lp_delta(lp_delta)}"
 
         region = acc_info.get("region", "na")
         gn = acc_info.get("game_name", "")
@@ -510,16 +567,28 @@ class Matches(commands.Cog):
 
         if is_clash:
             title = f"{display_name} has just {'won 🎉' if win else 'lost 😢'} in Clash!"
+        elif rank_change == "promoted":
+            title = f"{display_name} has promoted to {format_rank_label(rank_str)}! 🎉"
+        elif rank_change == "demoted":
+            title = f"{display_name} has demoted to {format_rank_label(rank_str)}! 😢"
         else:
             title = f"{display_name} has just {'won 🎉' if win else 'lost 😢'}!"
 
         color = discord.Color.green() if win else discord.Color.red()
+
+        streak_line = ""
+        if streak:
+            if win:
+                streak_line = f"**Streak:** 🔥 {streak}-Game Win Streak\n"
+            else:
+                streak_line = f"**Streak:** 🥶 {streak}-Game Loss Streak\n"
 
         desc = (
             f"**KDA:** `{kills}/{deaths}/{assists}`  |  **KP:** `{kp:.1f}%`\n"
             f"**Rank:** {formatted_rank}\n"
             f"**Duration:** {duration_str}\n"
             f"**Started:** <t:{start_ts}:R>\n"
+            f"{streak_line}"
         )
 
         embed = discord.Embed(title=_truncate(title, 256), description=desc, color=color)
