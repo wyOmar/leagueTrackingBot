@@ -13,27 +13,23 @@ class Membership(commands.Cog):
     async def on_guild_join(self, guild: discord.Guild):
         logger.info(f"Joined new guild: {guild.name} ({guild.id})")
 
-        # 1. Initialize the database for this guild
-        # Pushing default config immediately so the DB is ready for /admin
-        default_config = {
-            "dashboard_channel_id": None,
-            "announcement_channel_id": None,
-            "history_channel_id": None,
-            "announced_queue_ids": [420, 440], # Default to Ranked Solo/Duo & Flex
-            "announce_name_changes": True
-        }
-        await guilds.update_config(guild.id, default_config)
+        # 1. Initialize default guild config only if none exists (never overwrite existing config on re-invite)
+        await guilds.ensure_config(guild.id)
 
         # 2. Find a suitable channel to send the welcome message
         target_channel = None
         
+        def _can_send_embed(ch: discord.abc.GuildChannel) -> bool:
+            perms = ch.permissions_for(guild.me)
+            return perms.view_channel and perms.send_messages and perms.embed_links
+
         # First choice: The server's designated system messages channel
-        if guild.system_channel and guild.system_channel.permissions_for(guild.me).send_messages:
+        if guild.system_channel and _can_send_embed(guild.system_channel):
             target_channel = guild.system_channel
         else:
-            # Fallback: The first text channel we have permission to type in
+            # Fallback: The first text channel we have permission to type and embed in
             for channel in guild.text_channels:
-                if channel.permissions_for(guild.me).send_messages:
+                if _can_send_embed(channel):
                     target_channel = channel
                     break
 
@@ -136,8 +132,8 @@ class Membership(commands.Cog):
         # Attempt to DM the user, silently ignore if their DMs are closed
         try:
             await member.send(embed=embed)
-        except discord.Forbidden:
-            logger.debug(f"Could not send join DM to {member.id} (Forbidden).")
+        except (discord.Forbidden, discord.HTTPException):
+            logger.debug(f"Could not send join DM to {member.id}.")
 
     @commands.Cog.listener()
     async def on_member_remove(self, member: discord.Member):
@@ -153,6 +149,19 @@ class Membership(commands.Cog):
         if not accounts:
             return
 
+        # Respect server opt-outs and per-account visibility flags
+        member_config = await members.get_settings(member.guild.id, member.id)
+        if not member_config.get("enabled", True):
+            return
+
+        account_visibility = member_config.get("account_visibility") or {}
+        visible_accounts = [
+            acc for acc in accounts
+            if account_visibility.get(acc.get("puuid"), True)
+        ]
+        if not visible_accounts:
+            return
+
         # Announce departure in the guild's designated channel
         config = await guilds.get_config(member.guild.id)
         channel_id = config.get("announcement_channel_id")
@@ -161,11 +170,12 @@ class Membership(commands.Cog):
             channel = member.guild.get_channel(channel_id)
             if channel:
                 lines = []
-                for acc in accounts:
+                for acc in visible_accounts:
                     disp = acc.get("display") or f"{acc.get('game_name', 'Unknown')}#{acc.get('tag_line', '')}"
                     rank = acc.get("last_rank", "Unranked")
                     lp = acc.get("last_lp", 0)
-                    lines.append(f"• {disp} — {rank} {lp}LP")
+                    rank_text = "Unranked" if not rank or rank == "Unranked" else f"{rank} {lp}LP"
+                    lines.append(f"• {disp} — {rank_text}")
 
                 embed = discord.Embed(
                     title="Member Left",
@@ -178,15 +188,15 @@ class Membership(commands.Cog):
                 )
                 embed.add_field(
                     name="Linked Riot Accounts",
-                    value="\n".join(lines),
+                    value="\n".join(lines)[:1024],
                     inline=False
                 )
                 embed.set_footer(text="Member Tracker")
 
                 try:
                     await channel.send(embed=embed)
-                except discord.Forbidden:
-                    logger.warning(f"MembershipCog: Lacking permissions to send leave message in channel {channel_id}.")
+                except (discord.Forbidden, discord.HTTPException) as e:
+                    logger.warning(f"MembershipCog: Failed to send leave message in channel {channel_id}: {e}")
 
 async def setup(bot: commands.Bot):
     await bot.add_cog(Membership(bot))

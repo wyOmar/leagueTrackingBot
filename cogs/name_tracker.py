@@ -16,8 +16,10 @@ class NameTracker(commands.Cog):
         """Listens for name changes dispatched by the dashboard spectator poll."""
         logger.info(f"Name change detected for {discord_id}: {old_display} -> {new_display}")
         
-        # 1. Update the database globally
-        await users.update_account_name(int(discord_id), puuid, new_game_name, new_tag_line, new_display)
+        # 1. Update the database globally; skip announcing if another concurrent poll already updated it
+        updated = await users.update_account_name(int(discord_id), puuid, new_game_name, new_tag_line, new_display)
+        if not updated:
+            return
 
         # 2. Fan out announcements to opted-in servers
         # We only want guilds that have an announcement channel AND have name changes turned on
@@ -25,24 +27,25 @@ class NameTracker(commands.Cog):
             "announcement_channel_id": {"$ne": None},
             "announce_name_changes": True
         }
-        
-        async for guild_config in guilds_collection.find(query):
+
+        guild_configs = await guilds_collection.find(query).to_list(length=None)
+        for guild_config in guild_configs:
             guild_id = int(guild_config["_id"])
             channel_id = guild_config["announcement_channel_id"]
-            
+
             channel = self.bot.get_channel(channel_id)
             if not channel or not channel.guild.get_member(int(discord_id)):
                 continue
-                
+
             # Check if this user has server tracking enabled (defaults to True)
             member_setting = await members.get_settings(guild_id, int(discord_id))
             if not member_setting.get("enabled", True):
                 continue
-                
+
             # Check if this specific account is visible
-            if not member_setting.get("account_visibility", {}).get(puuid, True):
+            if not (member_setting.get("account_visibility") or {}).get(puuid, True):
                 continue
-                
+
             # Fetch the Discord user object to ping/display them
             user = self.bot.get_user(int(discord_id))
             user_mention = user.mention if user else f"<@{discord_id}>"
@@ -58,8 +61,8 @@ class NameTracker(commands.Cog):
 
             try:
                 await channel.send(embed=embed)
-            except discord.Forbidden:
-                logger.warning(f"NameTracker: Missing permissions to post in channel {channel_id}")
+            except (discord.Forbidden, discord.HTTPException) as e:
+                logger.warning(f"NameTracker: Failed to post in channel {channel_id}: {e}")
 
 async def setup(bot: commands.Bot):
     await bot.add_cog(NameTracker(bot))

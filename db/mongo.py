@@ -14,8 +14,14 @@ verifications_collection = db.pending_verifications
 
 async def setup_indexes():
     """Create necessary DB indexes on bot startup."""
+    existing_user_indexes = await users_collection.index_information()
+    if "discord_id_1" in existing_user_indexes:
+        await users_collection.drop_index("discord_id_1")
+
     await users_collection.create_index("accounts.puuid")
+    await members_collection.create_index("guild_id")
     await matches_collection.create_index("match_id", unique=True)
+    await verifications_collection.create_index("discord_id")
     
     # TTL Index for pending verifications (expires after 600 seconds / 10 mins)
     await verifications_collection.create_index("expires_at", expireAfterSeconds=0)

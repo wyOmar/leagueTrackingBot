@@ -54,6 +54,7 @@ class QueueSelect(discord.ui.Select):
         )
 
     async def callback(self, interaction: discord.Interaction):
+        await interaction.response.defer()
         selected_ids = [int(v) for v in self.values]
         await guilds.update_config(self.view.guild_id, {"announced_queue_ids": selected_ids})
         await self.view.refresh_view(interaction)
@@ -62,30 +63,49 @@ class QueueSelect(discord.ui.Select):
 class AdminConfigView(discord.ui.View):
     """The main interactive control panel."""
     def __init__(self, guild_id: int, initial_config: dict):
-        super().__init__(timeout=None)
+        super().__init__(timeout=900)
         self.guild_id = guild_id
         self.config = initial_config
         
         current_queues = initial_config.get('announced_queue_ids', [])
         self.add_item(QueueSelect(current_queues))
 
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if (
+            interaction.guild_id != self.guild_id
+            or not isinstance(interaction.user, discord.Member)
+            or not interaction.user.guild_permissions.manage_guild
+        ):
+            await interaction.response.send_message(
+                "❌ You need the **Manage Server** permission in this server to change these settings.",
+                ephemeral=True,
+            )
+            return False
+        return True
+
     async def refresh_view(self, interaction: discord.Interaction):
+        self.stop()
         new_config = await guilds.get_config(self.guild_id)
         embed = build_config_embed(interaction.guild, new_config)
         new_view = AdminConfigView(self.guild_id, new_config)
         
         if interaction.response.is_done():
-            await interaction.message.edit(embed=embed, view=new_view)
+            await interaction.edit_original_response(embed=embed, view=new_view)
         else:
             await interaction.response.edit_message(embed=embed, view=new_view)
 
     @discord.ui.select(cls=discord.ui.ChannelSelect, placeholder="Select Dashboard Channel...", channel_types=[discord.ChannelType.text], row=0)
     async def select_dash(self, interaction: discord.Interaction, select: discord.ui.ChannelSelect):
-        await guilds.update_config(self.guild_id, {"dashboard_channel_id": select.values[0].id})
+        await interaction.response.defer()
+        await guilds.update_config(
+            self.guild_id,
+            {"dashboard_channel_id": select.values[0].id, "dashboard_message_id": None},
+        )
         await self.refresh_view(interaction)
 
     @discord.ui.select(cls=discord.ui.ChannelSelect, placeholder="Select Match Results Channel...", channel_types=[discord.ChannelType.text], row=1)
     async def select_ann(self, interaction: discord.Interaction, select: discord.ui.ChannelSelect):
+        await interaction.response.defer()
         await guilds.update_config(self.guild_id, {"announcement_channel_id": select.values[0].id})
         await self.refresh_view(interaction)
 
@@ -93,12 +113,30 @@ class AdminConfigView(discord.ui.View):
 class OnboardingView(discord.ui.View):
     """Initial view shown if the guild has no channels configured yet."""
     def __init__(self, guild_id: int, initial_config: dict):
-        super().__init__(timeout=None)
+        super().__init__(timeout=900)
         self.guild_id = guild_id
         self.config = initial_config
+        self._creating = False
 
-    @discord.ui.button(label="Create Channels For Me", style=discord.ButtonStyle.success, custom_id="setup_create", emoji="✨")
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if (
+            interaction.guild_id != self.guild_id
+            or not isinstance(interaction.user, discord.Member)
+            or not interaction.user.guild_permissions.manage_guild
+        ):
+            await interaction.response.send_message(
+                "❌ You need the **Manage Server** permission in this server to configure the bot.",
+                ephemeral=True,
+            )
+            return False
+        return True
+
+    @discord.ui.button(label="Create Channels For Me", style=discord.ButtonStyle.success, emoji="✨")
     async def btn_create(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if self._creating:
+            return await interaction.response.defer()
+        self._creating = True
+        self.stop()
         await interaction.response.defer()
         guild = interaction.guild
 
@@ -108,28 +146,39 @@ class OnboardingView(discord.ui.View):
             guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, embed_links=True)
         }
 
+        dash_ch = None
+        ann_ch = None
+        saved = False
         try:
             # Attempt to create the channels
             dash_ch = await guild.create_text_channel('league-dashboard', overwrites=dashboard_overwrites, topic="Live tracked League of Legends matches.")
             ann_ch = await guild.create_text_channel('league-matches', topic="Post-game match results and scoreboards.")
 
             # Update DB with new channel IDs
-            self.config["dashboard_channel_id"] = dash_ch.id
-            self.config["announcement_channel_id"] = ann_ch.id
             await guilds.update_config(self.guild_id, {
                 "dashboard_channel_id": dash_ch.id,
+                "dashboard_message_id": None,
                 "announcement_channel_id": ann_ch.id
             })
+            saved = True
 
-            # Transition directly into the main config view
-            embed = build_config_embed(guild, self.config)
-            view = AdminConfigView(self.guild_id, self.config)
+            new_config = await guilds.get_config(self.guild_id)
+            embed = build_config_embed(guild, new_config)
+            view = AdminConfigView(self.guild_id, new_config)
             await interaction.edit_original_response(content="✅ **Setup Complete! Channels created.**", embed=embed, view=view)
 
         except discord.Forbidden:
+            if not saved:
+                for ch in (ann_ch, dash_ch):
+                    if ch is not None:
+                        try:
+                            await ch.delete(reason="FeedWatch setup rollback after partial channel creation")
+                        except discord.HTTPException:
+                            pass
             # FALLBACK: Bot lacks permissions. Drop them into the manual setup with a warning.
-            embed = build_config_embed(guild, self.config)
-            view = AdminConfigView(self.guild_id, self.config)
+            new_config = await guilds.get_config(self.guild_id)
+            embed = build_config_embed(guild, new_config)
+            view = AdminConfigView(self.guild_id, new_config)
             await interaction.edit_original_response(
                 content="⚠️ **I don't have the `Manage Channels` or `Manage Roles` permissions needed to create channels.**\nNo worries, you can manually select existing channels below!\n\n*(🚨 **Important:** Ensure I have `Send Messages`, `View Channel`, and `Embed Links` permissions in the channels you choose!)*", 
                 embed=embed, 
@@ -137,34 +186,64 @@ class OnboardingView(discord.ui.View):
             )
             
         except Exception as e:
+            if not saved:
+                for ch in (ann_ch, dash_ch):
+                    if ch is not None:
+                        try:
+                            await ch.delete(reason="FeedWatch setup rollback after error")
+                        except discord.HTTPException:
+                            pass
             logger.error(f"Failed to create channels for guild {guild.id}: {e}")
-            embed = build_config_embed(guild, self.config)
-            view = AdminConfigView(self.guild_id, self.config)
+            new_config = await guilds.get_config(self.guild_id)
+            embed = build_config_embed(guild, new_config)
+            view = AdminConfigView(self.guild_id, new_config)
             await interaction.edit_original_response(
                 content="❌ **An unexpected error occurred while creating channels.** Please select existing channels below instead.",
                 embed=embed,
                 view=view
             )
 
-    @discord.ui.button(label="I'll Use Existing Channels", style=discord.ButtonStyle.secondary, custom_id="setup_manual", emoji="🛠️")
+    @discord.ui.button(label="I'll Use Existing Channels", style=discord.ButtonStyle.secondary, emoji="🛠️")
     async def btn_manual(self, interaction: discord.Interaction, button: discord.ui.Button):
-        # User opted out of auto-creation; drop them into the standard panel
-        embed = build_config_embed(interaction.guild, self.config)
-        view = AdminConfigView(self.guild_id, self.config)
-        await interaction.response.edit_message(
+        self.stop()
+        await interaction.response.defer()
+        new_config = await guilds.get_config(self.guild_id)
+        embed = build_config_embed(interaction.guild, new_config)
+        view = AdminConfigView(self.guild_id, new_config)
+        await interaction.edit_original_response(
             content="✅ **Manual Setup**\nPlease select your existing channels below.\n\n*(🚨 **Important:** Ensure the bot has `Send Messages`, `View Channel`, and `Embed Links` permissions in the selected channels!)*", 
             embed=embed, 
             view=view
         )
 
 
-@app_commands.default_permissions(manage_guild=True)
 class GuildAdmin(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
 
+    async def cog_app_command_error(self, interaction: discord.Interaction, error: app_commands.AppCommandError):
+        if isinstance(error, app_commands.MissingPermissions):
+            msg = "❌ You need the **Manage Server** permission to use `/admin`."
+        elif isinstance(error, app_commands.NoPrivateMessage):
+            msg = "❌ This command can only be used inside a server."
+        else:
+            logger.exception(f"GuildAdmin command error: {error}")
+            msg = "❌ Something went wrong while running `/admin`. Please try again."
+
+        if interaction.response.is_done():
+            await interaction.followup.send(msg, ephemeral=True)
+        else:
+            await interaction.response.send_message(msg, ephemeral=True)
+
     @app_commands.command(name="admin", description="Open the FeedWatch Configuration Panel")
+    @app_commands.guild_only()
+    @app_commands.default_permissions(manage_guild=True)
+    @app_commands.checks.has_permissions(manage_guild=True)
     async def admin_config(self, interaction: discord.Interaction):
+        if not interaction.guild:
+            return await interaction.response.send_message("❌ This command can only be used inside a server.", ephemeral=True)
+
+        await interaction.response.defer(ephemeral=True)
         config = await guilds.get_config(interaction.guild_id)
         
         # Check if this is a first-time setup (no channels assigned)
@@ -177,12 +256,12 @@ class GuildAdmin(commands.Cog):
                 color=discord.Color.brand_green()
             )
             view = OnboardingView(interaction.guild_id, config)
-            await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+            await interaction.followup.send(embed=embed, view=view, ephemeral=True)
         else:
             # Drop straight into standard config panel
             embed = build_config_embed(interaction.guild, config)
             view = AdminConfigView(interaction.guild_id, config)
-            await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+            await interaction.followup.send(embed=embed, view=view, ephemeral=True)
 
 
 async def setup(bot):

@@ -1,8 +1,9 @@
 import discord
-from discord import app_commands
 from discord.ext import commands, tasks
 import asyncio
+from collections import OrderedDict
 import logging
+import time
 from urllib.parse import quote
 
 from utils.riot_client import riot_client
@@ -16,11 +17,24 @@ from utils.helpers import format_rank_string
 
 logger = logging.getLogger("MatchesCog")
 
+ACTIVE_GAME_TTL_SECONDS = 3 * 60 * 60  # Evict stale active_games entries after 3 hours
+MAX_ANNOUNCED_CACHE = 2000
+
+
 def parse_mongo_number(val) -> int:
     """Helper to safely parse numbers that might be in MongoDB Extended JSON format."""
+    if val is None:
+        return 0
     if isinstance(val, dict):
         return int(val.get("$numberLong", val.get("$numberInt", 0)))
     return int(val)
+
+
+def _truncate(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return text[: limit - 3] + "..."
+
 
 def format_names(names: list[str]) -> str:
     """Formats a list of names with proper English commas and 'and'."""
@@ -31,152 +45,203 @@ def format_names(names: list[str]) -> str:
     else:
         return ", ".join(names[:-1]) + f", and {names[-1]}"
 
+
 class Matches(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.active_games = {}
-        self.streamer_games = {}
-        self.announced_matches = set()
-        
+        self.announced_matches: OrderedDict[str, None] = OrderedDict()
+
         self.match_history_poll.start()
 
     def cog_unload(self):
         self.match_history_poll.cancel()
 
-    def add_active_game(self, puuid, game_data):
-        self.active_games[puuid] = game_data
+    def _mark_announced(self, match_id: str):
+        self.announced_matches[match_id] = None
+        self.announced_matches.move_to_end(match_id)
+        while len(self.announced_matches) > MAX_ANNOUNCED_CACHE:
+            self.announced_matches.popitem(last=False)
 
-    def add_streamer_game(self, puuid, game_data):
-        self.streamer_games[puuid] = game_data
+    def add_active_game(self, puuid: str, game_data: dict):
+        existing = self.active_games.get(puuid)
+        if existing and existing.get("game_id") == game_data.get("game_id"):
+            added_at = existing.get("added_at", time.monotonic())
+        else:
+            added_at = time.monotonic()
+        self.active_games[puuid] = {**game_data, "added_at": added_at}
 
     @tasks.loop(seconds=45)
     async def match_history_poll(self):
-        to_remove_active = []
-        
+        now = time.monotonic()
+        to_remove_active: list[tuple[str, object]] = []
+
         for puuid, info in list(self.active_games.items()):
+            game_id = info.get("game_id")
+            platform = info.get("platform")
+            if not game_id or not platform:
+                to_remove_active.append((puuid, game_id))
+                continue
+
+            if now - info.get("added_at", now) > ACTIVE_GAME_TTL_SECONDS:
+                logger.info(f"Evicting stale active game {game_id} for {puuid} after TTL.")
+                to_remove_active.append((puuid, game_id))
+                continue
+
+            expected_match_id = f"{platform.upper()}_{game_id}"
+            if expected_match_id in self.announced_matches:
+                to_remove_active.append((puuid, game_id))
+                continue
+
             try:
-                recent_matches = await riot_client.get_recent_matches(info["platform"], puuid, count=3)
-                
-                for match_id in recent_matches:
-                    if match_id in self.announced_matches:
-                        continue
-                        
-                    match_data = await riot_client.get_match(info["platform"], match_id)
-                    
-                    if str(match_data["info"]["gameId"]) == str(info["game_id"]):
-                        to_remove_active.append(puuid)
-                        
-                        game_duration = parse_mongo_number(match_data["info"].get("gameDuration", 0))
-                        if game_duration < 210:
-                            logger.info(f"Match {match_id} was a remake. Skipping announcement.")
-                            self.announced_matches.add(match_id)
-                            break
-                            
-                        await self.process_and_announce_match(match_id, match_data)
-                        break
-                        
+                recent_matches = await riot_client.get_recent_matches(platform, puuid, count=3)
+                matched_id = next(
+                    (mid for mid in recent_matches if mid.upper() == expected_match_id),
+                    None,
+                )
+                if not matched_id:
+                    continue
+
+                if matched_id in self.announced_matches:
+                    to_remove_active.append((puuid, game_id))
+                    continue
+
+                match_data = await riot_client.get_match(platform, matched_id)
+
+                game_info = match_data.get("info", {})
+                game_duration = parse_mongo_number(game_info.get("gameDuration", 0))
+                participants = game_info.get("participants", [])
+                early_surrender = bool(participants and participants[0].get("gameEndedInEarlySurrender"))
+                if game_duration < 210 or early_surrender:
+                    logger.info(f"Match {matched_id} was a remake. Skipping announcement.")
+                    self._mark_announced(matched_id)
+                    to_remove_active.append((puuid, game_id))
+                    continue
+
+                await self.process_and_announce_match(matched_id, match_data)
+                to_remove_active.append((puuid, game_id))
+
             except Exception as e:
                 logger.error(f"Error polling match history for {puuid}: {e}")
-                
-            await asyncio.sleep(0.5) 
 
-        for puuid in to_remove_active:
-            self.active_games.pop(puuid, None)
+            await asyncio.sleep(0.5)
+
+        for puuid, finished_game_id in to_remove_active:
+            current = self.active_games.get(puuid)
+            if current and current.get("game_id") == finished_game_id:
+                self.active_games.pop(puuid, None)
 
     async def process_and_announce_match(self, match_id: str, match_data: dict):
-        self.announced_matches.add(match_id)
         queue_id = match_data["info"]["queueId"]
+        participants = match_data["info"]["participants"]
+        participant_puuids = [p["puuid"] for p in participants if p.get("puuid")]
+
+        matched_users = await users_collection.find(
+            {"accounts.puuid": {"$in": participant_puuids}}
+        ).to_list(length=None)
+
+        puuid_to_owner: dict[str, tuple[str, dict]] = {}
+        for user in matched_users:
+            for acc in user.get("accounts", []):
+                acc_puuid = acc.get("puuid")
+                if acc_puuid:
+                    puuid_to_owner[acc_puuid] = (user["_id"], dict(acc))
+
         tracked_participants = []
         tracked_puuids = []
-        
-        participants = match_data["info"]["participants"]
         for p in participants:
-            puuid = p["puuid"]
-            user = await users_collection.find_one({"accounts.puuid": puuid})
-            if user:
+            puuid = p.get("puuid")
+            if puuid in puuid_to_owner:
+                discord_id, account_info = puuid_to_owner[puuid]
                 tracked_puuids.append(puuid)
-                account_info = next(a for a in user["accounts"] if a["puuid"] == puuid)
-
-                new_game_name = p.get("riotIdGameName")
-                new_tag_line = p.get("riotIdTagline")
-                if not (new_game_name and new_tag_line):
-                    riot_id_str = p.get("riotId")
-                    if riot_id_str and "#" in riot_id_str:
-                        new_game_name, new_tag_line = riot_id_str.split("#", 1)
-
-                if new_game_name and new_tag_line:
-                    new_display = f"{new_game_name}#{new_tag_line}"
-                    old_display = account_info.get("display") or (
-                        f"{account_info.get('game_name')}#{account_info.get('tag_line')}"
-                        if account_info.get("game_name") and account_info.get("tag_line")
-                        else None
-                    )
-                    if old_display and old_display != "Unknown#" and old_display != new_display:
-                        self.bot.dispatch(
-                            "league_name_change",
-                            user["_id"],
-                            puuid,
-                            old_display,
-                            new_game_name,
-                            new_tag_line,
-                            new_display
-                        )
-                    account_info["game_name"] = new_game_name
-                    account_info["tag_line"] = new_tag_line
-                    account_info["display"] = new_display
-
                 tracked_participants.append({
-                    "discord_id": user["_id"],
+                    "discord_id": discord_id,
                     "puuid": puuid,
-                    "account_info": account_info, 
+                    "account_info": account_info,
                     "stats": p
                 })
 
         if not tracked_participants:
+            self._mark_announced(match_id)
             return
 
-        await db_matches.save_match(match_data, tracked_puuids)
+        is_new_match = await db_matches.save_match(match_data, tracked_puuids)
+        self._mark_announced(match_id)
+        if not is_new_match:
+            logger.info(f"Match {match_id} already saved in DB. Skipping duplicate announcement.")
+            return
 
-        async for guild_config in guilds_collection.find({"announcement_channel_id": {"$ne": None}}):
-            guild_id = int(guild_config["_id"])
-            channel_id = guild_config["announcement_channel_id"]
-            allowed_queues = guild_config.get("announced_queue_ids", [])
-            
-            if queue_id not in allowed_queues:
-                continue
-                
-            channel = self.bot.get_channel(channel_id)
-            if not channel:
-                continue
+        # Fetch rank ONCE per tracked participant before fanning out across guilds
+        for tp in tracked_participants:
+            acc_info = tp["account_info"]
+            platform = acc_info.get("platform")
+            rank_result = await riot_client.get_rank(platform, tp["puuid"]) if platform else None
+            if rank_result is not None:
+                rank_str, lp = rank_result
+                await users.update_account_rank(tp["discord_id"], tp["puuid"], rank_str, lp)
+                tp["rank"] = (rank_str, lp)
+            else:
+                tp["rank"] = (acc_info.get("last_rank", "Unranked"), acc_info.get("last_lp", 0))
 
-            visible_participants = []
-            for tp in tracked_participants:
-                # Settings persist after a member leaves, so skip anyone not currently in the guild
-                if not channel.guild.get_member(int(tp["discord_id"])):
+        guild_configs = await guilds_collection.find(
+            {"announcement_channel_id": {"$ne": None}}
+        ).to_list(length=None)
+
+        for guild_config in guild_configs:
+            try:
+                guild_id = int(guild_config["_id"])
+                channel_id = guild_config["announcement_channel_id"]
+                allowed_queues = guild_config.get("announced_queue_ids", [])
+
+                if queue_id not in allowed_queues:
                     continue
-                member_setting = await members_collection.find_one({"_id": f"{guild_id}_{tp['discord_id']}"})
-                if member_setting:
-                    if not member_setting.get("enabled", True):
-                        continue
-                    if not member_setting.get("account_visibility", {}).get(tp["puuid"], True):
-                        continue
-                visible_participants.append(tp)
 
-            if visible_participants:
-                teams = {}
-                for tp in visible_participants:
-                    team_id = tp["stats"]["teamId"]
-                    teams.setdefault(team_id, []).append(tp)
-                
-                if len(teams) == 1:
-                    team_players = list(teams.values())[0]
-                    if len(team_players) == 1:
-                        await self.send_solo_announcement(channel, match_id, match_data, team_players[0])
+                channel = self.bot.get_channel(channel_id)
+                if not channel:
+                    continue
+
+                visible_participants = []
+                for tp in tracked_participants:
+                    # Settings persist after a member leaves, so skip anyone not currently in the guild
+                    if not channel.guild.get_member(int(tp["discord_id"])):
+                        continue
+                    member_setting = await members_collection.find_one({"_id": f"{guild_id}_{tp['discord_id']}"})
+                    if member_setting:
+                        if not member_setting.get("enabled", True):
+                            continue
+                        if not (member_setting.get("account_visibility") or {}).get(tp["puuid"], True):
+                            continue
+                    visible_participants.append(tp)
+
+                if visible_participants:
+                    teams = {}
+                    for tp in visible_participants:
+                        team_id = tp["stats"].get("teamId")
+                        teams.setdefault(team_id, []).append(tp)
+
+                    if len(teams) == 1:
+                        team_players = list(teams.values())[0]
+                        if len(team_players) == 1:
+                            await self.send_solo_announcement(channel, match_id, match_data, team_players[0])
+                        else:
+                            await self.send_grouped_announcement(channel, match_id, match_data, team_players)
+                    elif len(teams) == 2:
+                        team_a, team_b = list(teams.values())
+                        await self.send_showdown_announcement(channel, match_id, match_data, team_a, team_b)
                     else:
-                        await self.send_grouped_announcement(channel, match_id, match_data, team_players)
-                elif len(teams) == 2:
-                    team_a, team_b = list(teams.values())
-                    await self.send_showdown_announcement(channel, match_id, match_data, team_a, team_b)
+                        await self.send_grouped_announcement(channel, match_id, match_data, visible_participants)
+            except Exception as e:
+                logger.error(f"Failed to announce match {match_id} in guild {guild_config.get('_id')}: {e}")
+
+    def _lookup_champ_emoji(self, emoji_map: dict, champ_name: str) -> str:
+        champ_key = champ_name.replace(" ", "").replace("'", "")
+        if champ_key in emoji_map:
+            return emoji_map[champ_key]
+        champ_key_lower = champ_key.lower()
+        for k, v in emoji_map.items():
+            if k.lower() == champ_key_lower:
+                return v
+        return f"*{champ_name}*"
 
     async def _format_player_stats(self, channel: discord.TextChannel, p: dict, game_info: dict, show_emojis: bool = True) -> tuple[str, str, str, tuple]:
         stats = p["stats"]
@@ -192,14 +257,12 @@ class Matches(commands.Cog):
         display_name = member.display_name if member else acc_info.get("display", "Summoner")
 
         champ_name = stats["championName"]
-        role = stats.get("individualPosition", "UNKNOWN")
+        role = stats.get("individualPosition") or "UNKNOWN"
         image_data = (champ_name, role)
 
         emoji_map = getattr(self.bot, "app_emojis", {})
-        
-        champ_key = champ_name.replace(" ", "").replace("'", "")
-        champ_emoji = emoji_map.get(champ_key, f"*{champ_name}*")
-        
+        champ_emoji = self._lookup_champ_emoji(emoji_map, champ_name)
+
         role_emoji_map = {"TOP": "Top_icon", "JUNGLE": "Jungle_icon", "MIDDLE": "Middle_icon", "BOTTOM": "Bottom_icon", "UTILITY": "Support_icon"}
         role_emoji_name = role_emoji_map.get(role, "")
         role_emoji = emoji_map.get(role_emoji_name, "")
@@ -211,16 +274,14 @@ class Matches(commands.Cog):
 
         kills, deaths, assists = stats["kills"], stats["deaths"], stats["assists"]
 
-        rank_str, lp = await riot_client.get_rank(acc_info["platform"], p["puuid"])
-        await users.update_account_rank(p["discord_id"], p["puuid"], rank_str, lp)
-
+        rank_str, lp = p["rank"]
         formatted_rank = format_rank_string(rank_str, lp, emoji_map, include_lp_for_non_apex=True)
 
         region = acc_info.get("region", "na")
         gn = acc_info.get("game_name", "")
         tl = acc_info.get("tag_line", "")
-        slug = f"{quote(gn)}-{quote(tl)}" if tl else quote(gn)
-        
+        slug = f"{quote(gn, safe='')}-{quote(tl, safe='')}" if tl else quote(gn, safe="")
+
         riot_name_short = f"{gn}#{tl}"
         opgg_url = f"https://op.gg/summoners/{region}/{slug}"
         riot_name_long = f"[{riot_name_short}]({opgg_url})"
@@ -229,12 +290,12 @@ class Matches(commands.Cog):
             f"{emoji_prefix}**{display_name}** {riot_name_long}\n"
             f"└ `{kills}/{deaths}/{assists}` | {formatted_rank}"
         )
-        
+
         line_short = (
             f"{emoji_prefix}**{display_name}** {riot_name_short}\n"
             f"└ `{kills}/{deaths}/{assists}` | {formatted_rank}"
         )
-        
+
         return line_long, line_short, display_name, image_data
 
     def _get_log_link(self, match_id: str, base_p: dict, is_clash: bool) -> str:
@@ -252,7 +313,7 @@ class Matches(commands.Cog):
 
             platform_part, game_id_part = match_id.split('_')
             log_region = reverse_platform_map.get(platform_part.lower(), platform_part.lower())
-            
+
             log_url = f"https://www.leagueofgraphs.com/match/{log_region}/{game_id_part}#participant{log_participant}"
             return f"[League of Graphs]({log_url})"
         except Exception as e:
@@ -277,28 +338,26 @@ class Matches(commands.Cog):
             except (discord.NotFound, discord.HTTPException):
                 member = None
         display_name = member.display_name if member else acc_info.get("display", "Summoner")
-        
+
         team_id = stats["teamId"]
         team_members = [player for player in game_info["participants"] if player["teamId"] == team_id]
         team_kills = sum(player["kills"] for player in team_members)
-        
+
         kills, deaths, assists = stats["kills"], stats["deaths"], stats["assists"]
         kp = ((kills + assists) / max(1, team_kills)) * 100 if team_kills > 0 else 0.0
-        
+
         win = stats["win"]
 
         emoji_map = getattr(self.bot, "app_emojis", {})
-        
-        rank_str, lp = await riot_client.get_rank(acc_info["platform"], p["puuid"])
-        await users.update_account_rank(p["discord_id"], p["puuid"], rank_str, lp)
 
+        rank_str, lp = p["rank"]
         formatted_rank = format_rank_string(rank_str, lp, emoji_map, include_lp_for_non_apex=True)
 
         region = acc_info.get("region", "na")
         gn = acc_info.get("game_name", "")
         tl = acc_info.get("tag_line", "")
-        slug = f"{quote(gn)}-{quote(tl)}" if tl else quote(gn)
-        
+        slug = f"{quote(gn, safe='')}-{quote(tl, safe='')}" if tl else quote(gn, safe="")
+
         riot_name_short = f"{gn}#{tl}"
         opgg_url = f"https://op.gg/summoners/{region}/{slug}"
         log_link_md = self._get_log_link(match_id, p, is_clash)
@@ -307,7 +366,7 @@ class Matches(commands.Cog):
             title = f"{display_name} has just {'won 🎉' if win else 'lost 😢'} in Clash!"
         else:
             title = f"{display_name} has just {'won 🎉' if win else 'lost 😢'}!"
-            
+
         color = discord.Color.green() if win else discord.Color.red()
 
         desc = (
@@ -316,27 +375,27 @@ class Matches(commands.Cog):
             f"**Duration:** {duration_str}\n"
             f"**Started:** <t:{start_ts}:R>\n"
         )
-        
-        embed = discord.Embed(title=title, description=desc, color=color)
-        
+
+        embed = discord.Embed(title=_truncate(title, 256), description=desc, color=color)
+
         links_value = f"[{riot_name_short}]({opgg_url})"
         if log_link_md:
             links_value += f" • {log_link_md}"
-            
-        embed.add_field(name="", value=links_value, inline=False)
-        
+
+        embed.add_field(name="\u200b", value=_truncate(links_value, 1024), inline=False)
+
         champ_name = stats["championName"]
-        role = stats.get("individualPosition", "UNKNOWN")
-        
+        role = stats.get("individualPosition") or "UNKNOWN"
+
         img_bytes = await asyncio.to_thread(make_grouped_champion_images, [(champ_name, role)])
         file = discord.File(img_bytes, filename="grouped_champs.png")
         embed.set_thumbnail(url="attachment://grouped_champs.png")
-        
+
         await channel.send(embed=embed, file=file)
 
     async def send_grouped_announcement(self, channel: discord.TextChannel, match_id: str, match_data: dict, participants: list):
         game_info = match_data["info"]
-        
+
         duration_s = parse_mongo_number(game_info.get("gameDuration", 0))
         duration_str = f"{duration_s // 60}m {duration_s % 60}s"
         start_ts = parse_mongo_number(game_info.get("gameStartTimestamp", 0)) // 1000
@@ -357,30 +416,31 @@ class Matches(commands.Cog):
             title = f"{title_names} have just {'won 🎉' if win else 'lost'} in Clash!"
         else:
             title = f"{title_names} {'has' if len(display_names)==1 else 'have'} just {'won 🎉' if win else 'lost'}!"
-            
+
         color = discord.Color.green() if win else discord.Color.red()
         log_link_md = self._get_log_link(match_id, participants[0], is_clash)
 
-        embed = discord.Embed(title=title, color=color)
-        
+        embed = discord.Embed(title=_truncate(title, 256), color=color)
+
         desc = "\n".join(player_lines_long)
         if len(desc) > 4096:
             desc = "\n".join(player_lines_short)
-        embed.description = desc
-        
+        embed.description = _truncate(desc, 4096)
+
         footer_val = f"**Duration:** {duration_str}\n**Started:** <t:{start_ts}:R>"
-        if log_link_md: footer_val += f"\n{log_link_md}"
-        embed.add_field(name="", value=footer_val, inline=False)
-        
+        if log_link_md:
+            footer_val += f"\n{log_link_md}"
+        embed.add_field(name="\u200b", value=_truncate(footer_val, 1024), inline=False)
+
         img_bytes = await asyncio.to_thread(make_grouped_champion_images, image_data)
         file = discord.File(img_bytes, filename="grouped_champs.png")
         embed.set_thumbnail(url="attachment://grouped_champs.png")
-        
+
         await channel.send(embed=embed, file=file)
 
     async def send_showdown_announcement(self, channel: discord.TextChannel, match_id: str, match_data: dict, team_a: list, team_b: list):
         game_info = match_data["info"]
-        
+
         duration_s = parse_mongo_number(game_info.get("gameDuration", 0))
         duration_str = f"{duration_s // 60}m {duration_s % 60}s"
         start_ts = parse_mongo_number(game_info.get("gameStartTimestamp", 0)) // 1000
@@ -410,34 +470,35 @@ class Matches(commands.Cog):
         win_str = format_names(win_names)
         lose_str = format_names(lose_names)
         verb = "has" if len(win_names) == 1 else "have"
-        
+
         if is_clash:
             title = f"{win_str} {verb} just beat {lose_str} in Clash!"
         else:
             title = f"{win_str} {verb} just beat {lose_str}!"
 
-        embed = discord.Embed(title=title, color=discord.Color.gold())
-        
+        embed = discord.Embed(title=_truncate(title, 256), color=discord.Color.gold())
+
         win_val = "\n".join(win_lines_long)
         if len(win_val) > 1024:
-            win_val = "\n".join(win_lines_short)
-            
+            win_val = _truncate("\n".join(win_lines_short), 1024)
+
         lose_val = "\n".join(lose_lines_long)
         if len(lose_val) > 1024:
-            lose_val = "\n".join(lose_lines_short)
-        
+            lose_val = _truncate("\n".join(lose_lines_short), 1024)
+
         embed.add_field(name="🏆 Winners", value=win_val, inline=False)
         embed.add_field(name="💀 Losers", value=lose_val, inline=False)
 
         log_link_md = self._get_log_link(match_id, win_team[0], is_clash)
         footer_val = f"**Duration:** {duration_str}\n**Started:** <t:{start_ts}:R>"
-        if log_link_md: footer_val += f"\n{log_link_md}"
-        embed.add_field(name="", value=footer_val, inline=False)
+        if log_link_md:
+            footer_val += f"\n{log_link_md}"
+        embed.add_field(name="\u200b", value=_truncate(footer_val, 1024), inline=False)
 
         img_bytes = await asyncio.to_thread(make_grouped_champion_images, winner_images)
         file = discord.File(img_bytes, filename="grouped_champs.png")
         embed.set_thumbnail(url="attachment://grouped_champs.png")
-        
+
         await channel.send(embed=embed, file=file)
 
     @match_history_poll.before_loop

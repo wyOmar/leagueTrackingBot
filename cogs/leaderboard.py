@@ -2,10 +2,14 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 import asyncio
+import logging
 
 from db.mongo import users_collection, members_collection
 from db import users
 from utils.riot_client import riot_client
+from utils.helpers import get_rank_value, format_rank_string
+
+logger = logging.getLogger("LeaderboardCog")
 
 
 class Leaderboard(commands.Cog):
@@ -19,59 +23,61 @@ class Leaderboard(commands.Cog):
     @tasks.loop(hours=12)
     async def update_leaderboard(self):
         """Update user ranks and LP in the database."""
-        # Iterate asynchronously over all users in the collection
-        async for user in users_collection.find({}):
-            discord_id_str = user["_id"]
+        try:
+            # Materialize snapshot before slow Riot I/O so MongoDB cursor cannot time out
+            all_users = await users_collection.find({}).to_list(length=None)
+            for user in all_users:
+                discord_id_str = user["_id"]
 
-            for acc in user.get("accounts", []):
-                puuid = acc.get("puuid")
-                platform = acc.get("platform")
+                for acc in user.get("accounts", []):
+                    puuid = acc.get("puuid")
+                    platform = acc.get("platform")
 
-                if not puuid or not platform:
-                    continue
+                    if not puuid or not platform:
+                        continue
 
-                # Check if the Riot ID has changed (isolated so failures don't block rank updates)
-                try:
-                    account_data = await riot_client.get_account_by_puuid(platform, puuid)
-                    if account_data:
-                        new_game_name = account_data.get("gameName")
-                        new_tag_line = account_data.get("tagLine")
-                        if new_game_name and new_tag_line:
-                            new_display = f"{new_game_name}#{new_tag_line}"
-                            old_display = acc.get("display") or (
-                                f"{acc.get('game_name')}#{acc.get('tag_line')}"
-                                if acc.get("game_name") and acc.get("tag_line")
-                                else None
-                            )
-                            if old_display and old_display != "Unknown#" and old_display != new_display:
-                                self.bot.dispatch(
-                                    "league_name_change",
-                                    discord_id_str,
-                                    puuid,
-                                    old_display,
-                                    new_game_name,
-                                    new_tag_line,
-                                    new_display
+                    # Check if the Riot ID has changed (isolated so failures don't block rank updates)
+                    try:
+                        account_data = await riot_client.get_account_by_puuid(platform, puuid)
+                        if account_data:
+                            new_game_name = account_data.get("gameName")
+                            new_tag_line = account_data.get("tagLine")
+                            if new_game_name and new_tag_line:
+                                new_display = f"{new_game_name}#{new_tag_line}"
+                                old_display = acc.get("display") or (
+                                    f"{acc.get('game_name')}#{acc.get('tag_line')}"
+                                    if acc.get("game_name") and acc.get("tag_line")
+                                    else None
                                 )
-                except Exception as e:
-                    print(f"Error checking Riot ID for {puuid}: {e}")
+                                if old_display and old_display != "Unknown#" and old_display != new_display:
+                                    self.bot.dispatch(
+                                        "league_name_change",
+                                        discord_id_str,
+                                        puuid,
+                                        old_display,
+                                        new_game_name,
+                                        new_tag_line,
+                                        new_display
+                                    )
+                    except Exception as e:
+                        logger.error(f"Error checking Riot ID for {puuid}: {e}")
 
-                try:
-                    # get_rank returns a tuple of (rank, lp)
-                    rank, lp = await riot_client.get_rank(platform, puuid)
+                    try:
+                        rank_result = await riot_client.get_rank(platform, puuid)
+                        if rank_result is not None:
+                            rank, lp = rank_result
+                            await users.update_account_rank(
+                                int(discord_id_str),
+                                puuid,
+                                rank,
+                                lp
+                            )
+                    except Exception as e:
+                        logger.error(f"Error updating rank for {puuid}: {e}")
 
-                    # Update the specific account's rank using the new db method
-                    await users.update_account_rank(
-                        int(discord_id_str), 
-                        puuid, 
-                        rank, 
-                        lp
-                    )
-
-                except Exception as e:
-                    print(f"Error updating rank for {puuid}: {e}")
-
-                await asyncio.sleep(0.5)  # Rate limiting
+                    await asyncio.sleep(0.5)  # Rate limiting
+        except Exception:
+            logger.exception("Unhandled error in update_leaderboard; will retry next cycle.")
 
     @update_leaderboard.before_loop
     async def before_update_leaderboard(self):
@@ -95,13 +101,11 @@ class Leaderboard(commands.Cog):
             self.prev_button = discord.ui.Button(
                 style=discord.ButtonStyle.secondary,
                 label="◀️ Previous",
-                custom_id="prev",
                 disabled=(current_page == 0),
             )
             self.next_button = discord.ui.Button(
                 style=discord.ButtonStyle.secondary,
                 label="Next ▶️",
-                custom_id="next",
                 disabled=(current_page >= total_pages - 1),
             )
 
@@ -116,28 +120,43 @@ class Leaderboard(commands.Cog):
         ) -> bool:
             return True
 
+        def _sync_buttons(self):
+            self.prev_button.disabled = self.current_page <= 0
+            self.next_button.disabled = self.current_page >= self.total_pages - 1
+
         async def on_prev(self, interaction: discord.Interaction):
             if self.current_page <= 0:
-                return
+                return await interaction.response.defer()
             self.current_page -= 1
             await self._update(interaction)
 
         async def on_next(self, interaction: discord.Interaction):
             if self.current_page >= self.total_pages - 1:
-                return
+                return await interaction.response.defer()
             self.current_page += 1
             await self._update(interaction)
 
         async def _update(self, interaction: discord.Interaction):
-            embed, new_view = self.cog.create_rank_page(
-                interaction, self.rank_data, self.current_page
+            self._sync_buttons()
+            embed = self.cog.build_rank_page_embed(
+                interaction, self.rank_data, self.current_page, self.total_pages
             )
-            new_view.message = self.message
-            await interaction.response.edit_message(embed=embed, view=new_view)
+            await interaction.response.edit_message(embed=embed, view=self)
+
+        async def on_timeout(self):
+            for child in self.children:
+                if isinstance(child, discord.ui.Button):
+                    child.disabled = True
+            if self.message:
+                try:
+                    await self.message.edit(view=self)
+                except discord.HTTPException:
+                    pass
 
     # ───────────────────────── Rank leaderboard ─────────────────────────
 
     @app_commands.command(name="leaderboard", description="Show the rank leaderboard for this server.")
+    @app_commands.guild_only()
     async def leaderboard(self, interaction: discord.Interaction):
         """Show rank leaderboard."""
         await interaction.response.defer(thinking=True)
@@ -149,17 +168,24 @@ class Leaderboard(commands.Cog):
 
         # 1. Load any explicit per-server settings (opt-outs or per-account visibility overrides)
         server_members = await members_collection.find({"guild_id": guild_id_str}).to_list(length=None)
-        member_settings_map = {m["discord_id"]: m for m in server_members}
+        member_settings_map = {
+            str(m["discord_id"]): m for m in server_members if m.get("discord_id") is not None
+        }
 
-        # 2. Fetch all linked users; server tracking defaults to enabled unless opted out
-        all_users = await users_collection.find({"accounts.0": {"$exists": True}}).to_list(length=None)
+        # 2. Fetch linked users who are members of this guild; tracking defaults to enabled unless opted out
+        guild_member_ids = [str(m.id) for m in interaction.guild.members if not m.bot]
+        if not guild_member_ids:
+            return await interaction.followup.send("No valid ranked accounts found to display.")
+
+        all_users = await users_collection.find(
+            {"_id": {"$in": guild_member_ids}, "accounts.0": {"$exists": True}}
+        ).to_list(length=None)
 
         rank_data: list[dict] = []
 
         for user in all_users:
-            discord_id = user["_id"]
+            discord_id = str(user["_id"])
 
-            # Skip users who are not currently in this guild
             member = interaction.guild.get_member(int(discord_id))
             if not member:
                 continue
@@ -169,8 +195,7 @@ class Leaderboard(commands.Cog):
                 continue
 
             display_name = member.display_name
-
-            account_visibility = member_setting.get("account_visibility", {}) if member_setting else {}
+            account_visibility = (member_setting.get("account_visibility") or {}) if member_setting else {}
 
             highest_rank = None
             highest_value = -1
@@ -178,15 +203,13 @@ class Leaderboard(commands.Cog):
 
             for acc in user.get("accounts", []):
                 puuid = acc.get("puuid")
-                
-                # Check if this specific account is hidden in this server.
-                # Per db/members.py: "Missing keys imply 'True' if 'enabled' is True"
+
                 is_visible = account_visibility.get(puuid, True)
                 if not is_visible:
                     continue
 
-                rank = acc.get("last_rank", "Unranked")
-                lp = acc.get("last_lp", 0)
+                rank = acc.get("last_rank") or "Unranked"
+                lp = int(acc.get("last_lp") or 0)
                 value = self.rank_to_value(rank, lp)
                 if value > highest_value:
                     highest_value = value
@@ -195,8 +218,8 @@ class Leaderboard(commands.Cog):
 
             if highest_acc:
                 tier = (
-                    highest_rank.split()[0]
-                    if highest_rank and highest_rank != "Unranked"
+                    highest_rank.split()[0].title()
+                    if highest_rank and highest_rank.lower() != "unranked"
                     else "Unranked"
                 )
 
@@ -206,7 +229,7 @@ class Leaderboard(commands.Cog):
                         "display_name": display_name,
                         "rank": highest_rank,
                         "tier": tier,
-                        "lp": highest_acc.get("last_lp", 0),
+                        "lp": int(highest_acc.get("last_lp") or 0),
                         "rank_value": highest_value,
                         "region": highest_acc.get("region", "").upper(),
                         "display": highest_acc.get("display", "Unknown"),
@@ -224,18 +247,14 @@ class Leaderboard(commands.Cog):
         message = await interaction.followup.send(embed=embed, view=view)
         view.message = message
 
-    def create_rank_page(
+    def build_rank_page_embed(
         self,
         interaction: discord.Interaction,
         rank_data: list[dict],
-        page: int = 0,
-    ):
-        """Create a page of the rank leaderboard."""
+        page: int,
+        total_pages: int,
+    ) -> discord.Embed:
         items_per_page = 10
-        total_pages = max(
-            1, (len(rank_data) + items_per_page - 1) // items_per_page
-        )
-
         page = max(0, min(page, total_pages - 1))
         start_idx = page * items_per_page
         end_idx = min(start_idx + items_per_page, len(rank_data))
@@ -255,7 +274,6 @@ class Leaderboard(commands.Cog):
         for i, data in enumerate(page_items):
             position = start_idx + i + 1
 
-            # Convert stored string ID back to integer to fetch the guild member
             member = (
                 interaction.guild.get_member(int(data["discord_id"]))
                 if interaction.guild
@@ -270,7 +288,7 @@ class Leaderboard(commands.Cog):
                 header_emoji = tier_emoji or "•"
                 embed.add_field(
                     name=f"{header_emoji} {tier} {header_emoji}",
-                    value="",
+                    value="\u200b",
                     inline=False,
                 )
                 current_tier = tier
@@ -286,10 +304,8 @@ class Leaderboard(commands.Cog):
                 if medal
                 else f"**{position}. {name}**"
             )
-            detail_line = (
-                f"{tier_emoji + ' ' if tier_emoji else ''}"
-                f"{rank_str} {lp}LP • {display} ({region})"
-            )
+            formatted_rank = format_rank_string(rank_str, lp, emoji_map, include_lp_for_non_apex=True)
+            detail_line = f"{formatted_rank} • {display} ({region})"
 
             embed.add_field(
                 name=name_line,
@@ -298,49 +314,30 @@ class Leaderboard(commands.Cog):
             )
 
         embed.set_footer(text="Use the buttons below to navigate pages.")
+        return embed
 
+    def create_rank_page(
+        self,
+        interaction: discord.Interaction,
+        rank_data: list[dict],
+        page: int = 0,
+    ):
+        """Create a page of the rank leaderboard."""
+        items_per_page = 10
+        total_pages = max(
+            1, (len(rank_data) + items_per_page - 1) // items_per_page
+        )
+        page = max(0, min(page, total_pages - 1))
+
+        embed = self.build_rank_page_embed(interaction, rank_data, page, total_pages)
         view = self.RankPaginationView(
             self, rank_data, page, total_pages
         )
         return embed, view
 
-    def rank_to_value(self, rank: str, lp: int) -> int:
+    def rank_to_value(self, rank: str | None, lp: int | None) -> int:
         """Convert rank string to numeric value for sorting."""
-        if rank == "Unranked":
-            return -1
-
-        tier_values = {
-            "Iron": 0,
-            "Bronze": 400,
-            "Silver": 800,
-            "Gold": 1200,
-            "Platinum": 1600,
-            "Emerald": 2000,
-            "Diamond": 2400,
-            "Master": 2800,
-            "Grandmaster": 3200,
-            "Challenger": 3600,
-        }
-
-        division_values = {
-            "IV": 0,
-            "III": 100,
-            "II": 200,
-            "I": 300,
-        }
-
-        parts = rank.split()
-        if len(parts) != 2:
-            return -1
-
-        tier, division = parts
-        tier_value = tier_values.get(tier, 0)
-        division_value = division_values.get(division, 0)
-
-        if tier in ["Master", "Grandmaster", "Challenger"]:
-            return tier_value + lp
-
-        return tier_value + division_value + lp
+        return get_rank_value(rank, lp)
 
 
 async def setup(bot: commands.Bot):

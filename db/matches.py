@@ -1,20 +1,23 @@
 from datetime import datetime, timezone, timedelta
 from db.mongo import matches_collection
 
-async def save_match(match_data: dict, tracked_puuids: list[str]):
-    """Save a match globally to avoid duplicate processing."""
-    match_data["tracked_puuids"] = tracked_puuids
-    match_data["created_at"] = datetime.now(timezone.utc)
+async def save_match(match_data: dict, tracked_puuids: list[str]) -> bool:
+    """Save a match globally to avoid duplicate processing. Returns True only if newly inserted."""
     match_id = match_data["metadata"]["matchId"]
+    doc = {
+        **match_data,
+        "tracked_puuids": list(tracked_puuids),
+        "match_id": match_id,
+        "created_at": datetime.now(timezone.utc),
+    }
+    doc.pop("_id", None)
 
-    match_data["match_id"] = match_id  
-    
     result = await matches_collection.update_one(
         {"_id": match_id},
-        {"$set": match_data},
+        {"$setOnInsert": doc},
         upsert=True
     )
-    return result.upserted_id is not None or result.modified_count > 0
+    return result.upserted_id is not None
 async def get_match(match_id: str):
     return await matches_collection.find_one({"_id": match_id})
 
