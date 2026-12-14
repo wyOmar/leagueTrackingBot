@@ -101,9 +101,9 @@ class Membership(commands.Cog):
         if not accounts:
             return
 
-        # If they already opted in previously (e.g., rejoining the server), keep their settings active
+        # Tracking is enabled by default in all servers; only DM if they had previously paused tracking here
         member_config = await members.get_settings(member.guild.id, member.id)
-        if member_config.get("enabled", False):
+        if member_config.get("enabled", True):
             return
 
         # Build account list for the DM
@@ -113,11 +113,12 @@ class Membership(commands.Cog):
             lines.append(f"• **{disp}**")
 
         embed = discord.Embed(
-            title=f"Welcome to {member.guild.name}!",
+            title=f"Welcome back to {member.guild.name}!",
             description=(
-                f"We noticed you have linked Riot account(s) with **{self.bot.user.name}**!\n\n"
-                f"Because we respect your privacy, your matches are **NOT** automatically announced in this new server. "
-                f"If you'd like to show up on the dashboard and have your games announced here, you'll need to explicitly opt in."
+                f"We noticed you have linked Riot account(s) with **{self.bot.user.name}**, "
+                f"and your server tracking is currently **paused** for **{member.guild.name}**.\n\n"
+                f"If you'd like to show up on the dashboard and have your games announced here again, "
+                f"you can turn tracking back on anytime."
             ),
             color=discord.Color.blue()
         )
@@ -127,7 +128,7 @@ class Membership(commands.Cog):
             inline=False
         )
         embed.add_field(
-            name="How to Opt-in",
+            name="How to Re-enable",
             value=f"Type the `/accounts` command inside **{member.guild.name}** to open your dashboard and turn on Server Tracking.",
             inline=False
         )

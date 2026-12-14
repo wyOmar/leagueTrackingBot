@@ -151,14 +151,15 @@ class Matches(commands.Cog):
 
             visible_participants = []
             for tp in tracked_participants:
-                member_setting = await members_collection.find_one({"_id": f"{guild_id}_{tp['discord_id']}"})
-                if not member_setting or not member_setting.get("enabled", False):
-                    continue
-                if not member_setting.get("account_visibility", {}).get(tp["puuid"], True):
-                    continue
                 # Settings persist after a member leaves, so skip anyone not currently in the guild
                 if not channel.guild.get_member(int(tp["discord_id"])):
                     continue
+                member_setting = await members_collection.find_one({"_id": f"{guild_id}_{tp['discord_id']}"})
+                if member_setting:
+                    if not member_setting.get("enabled", True):
+                        continue
+                    if not member_setting.get("account_visibility", {}).get(tp["puuid"], True):
+                        continue
                 visible_participants.append(tp)
 
             if visible_participants:

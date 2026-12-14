@@ -34,9 +34,9 @@ class NameTracker(commands.Cog):
             if not channel or not channel.guild.get_member(int(discord_id)):
                 continue
                 
-            # Check if this user is opted-in for this specific guild
+            # Check if this user has server tracking enabled (defaults to True)
             member_setting = await members.get_settings(guild_id, int(discord_id))
-            if not member_setting.get("enabled", False):
+            if not member_setting.get("enabled", True):
                 continue
                 
             # Check if this specific account is visible
