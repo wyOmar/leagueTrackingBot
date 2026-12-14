@@ -83,7 +83,7 @@ class Dashboard(commands.Cog):
             "champion_name": champ_info["name"],
             "champion_id": champ_info["id"],
             "platform": platform_id,
-            "queue_id": game_data.get("gameQueueConfigId", 0),
+            "queue_id": game_data.get("gameQueueConfigId") or 0,
             "start_time": game_data.get("gameStartTime", 0),
         }
 
