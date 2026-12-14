@@ -142,7 +142,7 @@ class UserSettingsView(discord.ui.View):
         self.user_accounts = user_accounts
         self.client = client
         
-        self.is_tracked = member_config.get("enabled", False)
+        self.is_tracked = member_config.get("enabled", True)
         self.account_visibility = member_config.get("account_visibility", {})
         
         self.update_global_button()
@@ -203,7 +203,7 @@ class UserSettings(commands.Cog):
         embed = build_settings_embed(
             interaction.user,
             interaction.guild.name,
-            member_config.get("enabled", False),
+            member_config.get("enabled", True),
             user_accounts,
             member_config.get("account_visibility", {}),
             guild_config,

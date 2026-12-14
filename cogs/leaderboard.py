@@ -147,39 +147,30 @@ class Leaderboard(commands.Cog):
 
         guild_id_str = str(interaction.guild.id)
 
-        # 1. Fetch only members who have explicitly opted-in to THIS server
-        server_members_cursor = members_collection.find({
-            "guild_id": guild_id_str,
-            "enabled": True
-        })
-        server_members = await server_members_cursor.to_list(length=None)
+        # 1. Load any explicit per-server settings (opt-outs or per-account visibility overrides)
+        server_members = await members_collection.find({"guild_id": guild_id_str}).to_list(length=None)
+        member_settings_map = {m["discord_id"]: m for m in server_members}
 
-        if not server_members:
-            return await interaction.followup.send("No ranked players have opted into tracking for this server.")
+        # 2. Fetch all linked users; server tracking defaults to enabled unless opted out
+        all_users = await users_collection.find({"accounts.0": {"$exists": True}}).to_list(length=None)
 
-        # 2. Build a lookup map for visibility and a list of Discord IDs
-        # Format: { "discord_id_str": { "puuid1": True, "puuid2": False } }
-        member_visibility_map = {
-            m["discord_id"]: m.get("account_visibility", {}) 
-            for m in server_members
-        }
-        valid_discord_ids = list(member_visibility_map.keys())
-
-        # 3. Fetch ONLY the global user profiles that match the opted-in IDs
-        all_users = await users_collection.find({"_id": {"$in": valid_discord_ids}}).to_list(length=None)
-        
         rank_data: list[dict] = []
 
         for user in all_users:
             discord_id = user["_id"]
-            
+
             # Skip users who are not currently in this guild
             member = interaction.guild.get_member(int(discord_id))
             if not member:
                 continue
+
+            member_setting = member_settings_map.get(discord_id)
+            if member_setting and not member_setting.get("enabled", True):
+                continue
+
             display_name = member.display_name
 
-            account_visibility = member_visibility_map.get(discord_id, {})
+            account_visibility = member_setting.get("account_visibility", {}) if member_setting else {}
 
             highest_rank = None
             highest_value = -1
