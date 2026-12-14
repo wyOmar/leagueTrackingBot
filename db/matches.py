@@ -1,4 +1,5 @@
 from datetime import datetime, timezone, timedelta
+from config import QUEUE_SOLO
 from db.mongo import matches_collection
 
 _PARTICIPANT_SUMMARY_FIELDS = (
@@ -60,6 +61,74 @@ async def save_match(match_data: dict, tracked_puuids: list[str]) -> bool:
     return result.upserted_id is not None
 async def get_match(match_id: str):
     return await matches_collection.find_one({"_id": match_id})
+
+
+def _parse_number(val) -> int:
+    if val is None:
+        return 0
+    if isinstance(val, dict):
+        return int(val.get("$numberLong", val.get("$numberInt", 0)))
+    return int(val)
+
+
+async def get_solo_streak(
+    puuids: list[str],
+    current_match_id: str,
+    current_win: bool,
+    current_end_ts: int | None = None,
+    max_scan: int = 100,
+) -> int:
+    """Count consecutive Solo/Duo (420) matches with outcome `current_win` across all `puuids`."""
+    puuid_set = {p for p in puuids if p}
+    if not puuid_set:
+        return 1
+
+    query: dict = {
+        "tracked_puuids": {"$in": list(puuid_set)},
+        "info.queueId": QUEUE_SOLO,
+        "_id": {"$ne": current_match_id},
+    }
+    if current_end_ts:
+        query["info.gameEndTimestamp"] = {"$lte": current_end_ts}
+
+    cursor = (
+        matches_collection.find(
+            query,
+            {
+                "_id": 0,
+                "info.gameDuration": 1,
+                "info.participants.puuid": 1,
+                "info.participants.win": 1,
+                "info.participants.gameEndedInEarlySurrender": 1,
+            },
+        )
+        .sort("info.gameEndTimestamp", -1)
+        .limit(max_scan)
+        .batch_size(20)
+    )
+
+    streak = 1
+    try:
+        async for doc in cursor:
+            info = doc.get("info") or {}
+            participants = info.get("participants") or []
+            duration = _parse_number(info.get("gameDuration"))
+            early_surrender = bool(participants and participants[0].get("gameEndedInEarlySurrender"))
+            if duration < 210 or early_surrender:
+                continue
+
+            participant = next((p for p in participants if p.get("puuid") in puuid_set), None)
+            if participant is None:
+                continue
+
+            if bool(participant.get("win")) == current_win:
+                streak += 1
+            else:
+                break
+    finally:
+        await cursor.close()
+
+    return streak
 
 async def get_user_matches(puuids: list[str], limit: int = 5):
     """Fetch recent matches involving any of the user's PUUIDs."""

@@ -39,6 +39,10 @@ async def setup_indexes():
     await asyncio.gather(
         users_collection.create_index("accounts.puuid"),
         members_collection.create_index("guild_id"),
+        matches_collection.create_index(
+            [("tracked_puuids", 1), ("info.queueId", 1), ("info.gameEndTimestamp", -1)],
+            name="tracked_puuids_queue_end_idx",
+        ),
         verifications_collection.create_index("discord_id"),
         # TTL Index for pending verifications (expires after 600 seconds / 10 mins)
         verifications_collection.create_index("expires_at", expireAfterSeconds=0),
