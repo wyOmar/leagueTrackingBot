@@ -2,15 +2,17 @@ import discord
 from discord.ext import commands, tasks
 import asyncio
 from collections import OrderedDict
+import io
 import logging
 import time
 from urllib.parse import quote
 
 from utils.riot_client import riot_client
-from db.mongo import users_collection, guilds_collection, members_collection
+from db.mongo import users_collection, guilds_collection
 from db import matches as db_matches
+from db import members as db_members
 from db import users
-from config import QUEUE_ID_MAP, PLATFORM_MAP
+from config import QUEUE_ID_MAP, PLATFORM_MAP, QUEUE_SOLO
 
 from utils.image_generator import make_grouped_champion_images
 from utils.helpers import format_rank_string
@@ -18,7 +20,21 @@ from utils.helpers import format_rank_string
 logger = logging.getLogger("MatchesCog")
 
 ACTIVE_GAME_TTL_SECONDS = 3 * 60 * 60  # Evict stale active_games entries after 3 hours
+DISAPPEARED_GRACE_SECONDS = 12 * 60    # Evict cancelled/custom games 12m after disappearing from Spectator
 MAX_ANNOUNCED_CACHE = 2000
+
+REVERSE_PLATFORM_MAP = {v: k for k, v in PLATFORM_MAP.items()}
+ROLE_EMOJI_MAP = {
+    "TOP": "Top_icon",
+    "JUNGLE": "Jungle_icon",
+    "MIDDLE": "Middle_icon",
+    "BOTTOM": "Bottom_icon",
+    "UTILITY": "Support_icon",
+}
+ROLE_LOG_MAP = {
+    (100, "TOP"): 1, (100, "JUNGLE"): 2, (100, "MIDDLE"): 3, (100, "BOTTOM"): 4, (100, "UTILITY"): 5,
+    (200, "TOP"): 6, (200, "JUNGLE"): 7, (200, "MIDDLE"): 8, (200, "BOTTOM"): 9, (200, "UTILITY"): 10,
+}
 
 
 def parse_mongo_number(val) -> int:
@@ -58,53 +74,95 @@ class Matches(commands.Cog):
         self.match_history_poll.cancel()
 
     def _mark_announced(self, match_id: str):
-        self.announced_matches[match_id] = None
-        self.announced_matches.move_to_end(match_id)
+        key = match_id.upper()
+        self.announced_matches[key] = None
+        self.announced_matches.move_to_end(key)
         while len(self.announced_matches) > MAX_ANNOUNCED_CACHE:
             self.announced_matches.popitem(last=False)
 
-    def add_active_game(self, puuid: str, game_data: dict):
-        existing = self.active_games.get(puuid)
-        if existing and existing.get("game_id") == game_data.get("game_id"):
-            added_at = existing.get("added_at", time.monotonic())
+    def add_active_game(self, puuid: str, game_data: dict, allowed_queues: set[int] | None = None):
+        game_id = game_data.get("game_id")
+        platform = game_data.get("platform")
+        queue_id = game_data.get("queue_id", 0)
+        if not game_id or not platform:
+            return
+        if allowed_queues is not None and queue_id not in allowed_queues:
+            return
+
+        match_key = f"{platform.upper()}_{game_id}"
+        if match_key in self.announced_matches:
+            return
+
+        existing = self.active_games.get(match_key)
+        if existing:
+            if puuid not in existing["puuids"]:
+                existing["puuids"].append(puuid)
+            existing["disappeared_at"] = None
         else:
-            added_at = time.monotonic()
-        self.active_games[puuid] = {**game_data, "added_at": added_at}
+            self.active_games[match_key] = {
+                "game_id": game_id,
+                "platform": platform,
+                "queue_id": queue_id,
+                "puuids": [puuid],
+                "added_at": time.monotonic(),
+                "disappeared_at": None,
+            }
+
+    def sync_live_games(self, live_match_keys: set[str], *, had_errors: bool = False):
+        """Mark games that disappeared from Spectator so cancelled/custom games evict after grace period."""
+        now = time.monotonic()
+        for match_key, info in self.active_games.items():
+            if match_key in live_match_keys:
+                info["disappeared_at"] = None
+            elif not had_errors and info.get("disappeared_at") is None:
+                info["disappeared_at"] = now
 
     @tasks.loop(seconds=45)
     async def match_history_poll(self):
         now = time.monotonic()
-        to_remove_active: list[tuple[str, object]] = []
+        to_remove_keys: list[str] = []
+        to_poll: list[tuple[str, dict]] = []
 
-        for puuid, info in list(self.active_games.items()):
+        for match_key, info in list(self.active_games.items()):
             game_id = info.get("game_id")
             platform = info.get("platform")
-            if not game_id or not platform:
-                to_remove_active.append((puuid, game_id))
+            puuids = info.get("puuids") or []
+            if not game_id or not platform or not puuids:
+                to_remove_keys.append(match_key)
                 continue
 
             if now - info.get("added_at", now) > ACTIVE_GAME_TTL_SECONDS:
-                logger.info(f"Evicting stale active game {game_id} for {puuid} after TTL.")
-                to_remove_active.append((puuid, game_id))
+                logger.info(f"Evicting stale active game {match_key} after TTL.")
+                to_remove_keys.append(match_key)
                 continue
 
-            expected_match_id = f"{platform.upper()}_{game_id}"
-            if expected_match_id in self.announced_matches:
-                to_remove_active.append((puuid, game_id))
+            disappeared_at = info.get("disappeared_at")
+            if disappeared_at is not None and (now - disappeared_at) > DISAPPEARED_GRACE_SECONDS:
+                logger.info(f"Evicting missing/cancelled game {match_key} after grace period.")
+                to_remove_keys.append(match_key)
                 continue
 
+            if match_key in self.announced_matches:
+                to_remove_keys.append(match_key)
+                continue
+
+            to_poll.append((match_key, info))
+
+        async def _poll_one(match_key: str, info: dict):
+            platform = info["platform"]
+            rep_puuid = info["puuids"][0]
             try:
-                recent_matches = await riot_client.get_recent_matches(platform, puuid, count=3)
+                recent_matches = await riot_client.get_recent_matches(platform, rep_puuid, count=3)
                 matched_id = next(
-                    (mid for mid in recent_matches if mid.upper() == expected_match_id),
+                    (mid for mid in recent_matches if mid.upper() == match_key),
                     None,
                 )
                 if not matched_id:
-                    continue
+                    return
 
-                if matched_id in self.announced_matches:
-                    to_remove_active.append((puuid, game_id))
-                    continue
+                if matched_id.upper() in self.announced_matches:
+                    to_remove_keys.append(match_key)
+                    return
 
                 match_data = await riot_client.get_match(platform, matched_id)
 
@@ -115,21 +173,20 @@ class Matches(commands.Cog):
                 if game_duration < 210 or early_surrender:
                     logger.info(f"Match {matched_id} was a remake. Skipping announcement.")
                     self._mark_announced(matched_id)
-                    to_remove_active.append((puuid, game_id))
-                    continue
+                    to_remove_keys.append(match_key)
+                    return
 
                 await self.process_and_announce_match(matched_id, match_data)
-                to_remove_active.append((puuid, game_id))
+                to_remove_keys.append(match_key)
 
             except Exception as e:
-                logger.error(f"Error polling match history for {puuid}: {e}")
+                logger.error(f"Error polling match history for {match_key} ({rep_puuid}): {e}")
 
-            await asyncio.sleep(0.5)
+        if to_poll:
+            await asyncio.gather(*(_poll_one(mk, info) for mk, info in to_poll))
 
-        for puuid, finished_game_id in to_remove_active:
-            current = self.active_games.get(puuid)
-            if current and current.get("game_id") == finished_game_id:
-                self.active_games.pop(puuid, None)
+        for match_key in to_remove_keys:
+            self.active_games.pop(match_key, None)
 
     async def process_and_announce_match(self, match_id: str, match_data: dict):
         queue_id = match_data["info"]["queueId"]
@@ -171,7 +228,7 @@ class Matches(commands.Cog):
             logger.info(f"Match {match_id} already saved in DB. Skipping duplicate announcement.")
             return
 
-        # Check for Riot ID name changes and fetch rank ONCE per tracked participant before fanning out across guilds
+        # Check for Riot ID name changes for all tracked participants
         for tp in tracked_participants:
             acc_info = tp["account_info"]
             stats = tp["stats"]
@@ -204,38 +261,86 @@ class Matches(commands.Cog):
                 acc_info["tag_line"] = new_tag_line
                 acc_info["display"] = new_display
 
-            platform = acc_info.get("platform")
-            rank_result = await riot_client.get_rank(platform, tp["puuid"]) if platform else None
-            if rank_result is not None:
-                rank_str, lp = rank_result
-                await users.update_account_rank(tp["discord_id"], tp["puuid"], rank_str, lp)
-                tp["rank"] = (rank_str, lp)
-            else:
-                tp["rank"] = (acc_info.get("last_rank", "Unranked"), acc_info.get("last_lp", 0))
+        # Only Ranked Solo/Duo (420) can change RANKED_SOLO_5x5 rank; fetch concurrently alongside guild configs
+        async def _fetch_rank_for(tp: dict):
+            platform = tp["account_info"].get("platform")
+            if queue_id != QUEUE_SOLO or not platform:
+                return None
+            return await riot_client.get_rank(platform, tp["puuid"])
 
-        guild_configs = await guilds_collection.find(
-            {"announcement_channel_id": {"$ne": None}}
+        guild_configs_task = guilds_collection.find(
+            {"announcement_channel_id": {"$ne": None}, "announced_queue_ids": queue_id},
+            {"announcement_channel_id": 1},
         ).to_list(length=None)
 
+        rank_results, guild_configs = await asyncio.gather(
+            asyncio.gather(*(_fetch_rank_for(tp) for tp in tracked_participants)),
+            guild_configs_task,
+        )
+
+        rank_updates: list[tuple[str | int, str, str, int]] = []
+        for tp, rank_result in zip(tracked_participants, rank_results):
+            acc_info = tp["account_info"]
+            old_rank = acc_info.get("last_rank", "Unranked")
+            old_lp = int(acc_info.get("last_lp") or 0)
+            if rank_result is not None:
+                rank_str, lp = rank_result
+                tp["rank"] = (rank_str, lp)
+                if rank_str != old_rank or lp != old_lp:
+                    rank_updates.append((tp["discord_id"], tp["puuid"], rank_str, lp))
+            else:
+                tp["rank"] = (old_rank, old_lp)
+
+        if rank_updates:
+            await users.bulk_update_account_ranks(rank_updates)
+
+        if not guild_configs:
+            return
+
+        # Pre-resolve channels and batch all per-guild member visibility checks in 1 DB round-trip
+        candidate_guilds = []
+        member_doc_ids: list[str] = []
         for guild_config in guild_configs:
+            guild_id = int(guild_config["_id"])
+            channel = self.bot.get_channel(guild_config["announcement_channel_id"])
+            if not channel:
+                continue
+            present_tps = [tp for tp in tracked_participants if channel.guild.get_member(int(tp["discord_id"]))]
+            if not present_tps:
+                continue
+            candidate_guilds.append((guild_id, channel, present_tps))
+            for tp in present_tps:
+                member_doc_ids.append(f"{guild_id}_{tp['discord_id']}")
+
+        if not candidate_guilds:
+            return
+
+        member_settings_map = await db_members.get_settings_bulk(member_doc_ids)
+
+        # Memoize rendered PNG bytes per unique visible (champion, role) tuple to avoid duplicate PIL work
+        # while preserving per-guild visibility/privacy.
+        image_cache: dict[tuple[tuple[str, str], ...], bytes] = {}
+        image_locks: dict[tuple[tuple[str, str], ...], asyncio.Lock] = {}
+
+        async def _get_cached_image(image_data: list[tuple[str, str]]) -> io.BytesIO:
+            key = tuple(image_data)
+            cached = image_cache.get(key)
+            if cached is not None:
+                return io.BytesIO(cached)
+            lock = image_locks.setdefault(key, asyncio.Lock())
+            async with lock:
+                cached = image_cache.get(key)
+                if cached is None:
+                    buf = await asyncio.to_thread(make_grouped_champion_images, list(key))
+                    cached = buf.getvalue()
+                    image_cache[key] = cached
+                return io.BytesIO(cached)
+
+        async def _announce_in_guild(guild_id: int, channel: discord.TextChannel, present_tps: list[dict]):
             try:
-                guild_id = int(guild_config["_id"])
-                channel_id = guild_config["announcement_channel_id"]
-                allowed_queues = guild_config.get("announced_queue_ids", [])
-
-                if queue_id not in allowed_queues:
-                    continue
-
-                channel = self.bot.get_channel(channel_id)
-                if not channel:
-                    continue
-
                 visible_participants = []
-                for tp in tracked_participants:
-                    # Settings persist after a member leaves, so skip anyone not currently in the guild
-                    if not channel.guild.get_member(int(tp["discord_id"])):
-                        continue
-                    member_setting = await members_collection.find_one({"_id": f"{guild_id}_{tp['discord_id']}"})
+                for tp in present_tps:
+                    member_setting = member_settings_map.get(f"{guild_id}_{tp['discord_id']}")
                     if member_setting:
                         if not member_setting.get("enabled", True):
                             continue
@@ -252,16 +357,26 @@ class Matches(commands.Cog):
                     if len(teams) == 1:
                         team_players = list(teams.values())[0]
                         if len(team_players) == 1:
-                            await self.send_solo_announcement(channel, match_id, match_data, team_players[0])
+                            await self.send_solo_announcement(
+                                channel, match_id, match_data, team_players[0], _get_cached_image
+                            )
                         else:
-                            await self.send_grouped_announcement(channel, match_id, match_data, team_players)
+                            await self.send_grouped_announcement(
+                                channel, match_id, match_data, team_players, _get_cached_image
+                            )
                     elif len(teams) == 2:
                         team_a, team_b = list(teams.values())
-                        await self.send_showdown_announcement(channel, match_id, match_data, team_a, team_b)
+                        await self.send_showdown_announcement(
+                            channel, match_id, match_data, team_a, team_b, _get_cached_image
+                        )
                     else:
-                        await self.send_grouped_announcement(channel, match_id, match_data, visible_participants)
+                        await self.send_grouped_announcement(
+                            channel, match_id, match_data, visible_participants, _get_cached_image
+                        )
             except Exception as e:
-                logger.error(f"Failed to announce match {match_id} in guild {guild_config.get('_id')}: {e}")
+                logger.error(f"Failed to announce match {match_id} in guild {guild_id}: {e}")
+
+        await asyncio.gather(*(_announce_in_guild(gid, ch, tps) for gid, ch, tps in candidate_guilds))
 
     def _lookup_champ_emoji(self, emoji_map: dict, champ_name: str) -> str:
         champ_key = champ_name.replace(" ", "").replace("'", "")
@@ -293,8 +408,7 @@ class Matches(commands.Cog):
         emoji_map = getattr(self.bot, "app_emojis", {})
         champ_emoji = self._lookup_champ_emoji(emoji_map, champ_name)
 
-        role_emoji_map = {"TOP": "Top_icon", "JUNGLE": "Jungle_icon", "MIDDLE": "Middle_icon", "BOTTOM": "Bottom_icon", "UTILITY": "Support_icon"}
-        role_emoji_name = role_emoji_map.get(role, "")
+        role_emoji_name = ROLE_EMOJI_MAP.get(role, "")
         role_emoji = emoji_map.get(role_emoji_name, "")
 
         if show_emojis:
@@ -332,17 +446,12 @@ class Matches(commands.Cog):
         if is_clash:
             return ""
         try:
-            reverse_platform_map = {v: k for k, v in PLATFORM_MAP.items()}
-            role_map = {
-                (100, "TOP"): 1, (100, "JUNGLE"): 2, (100, "MIDDLE"): 3, (100, "BOTTOM"): 4, (100, "UTILITY"): 5,
-                (200, "TOP"): 6, (200, "JUNGLE"): 7, (200, "MIDDLE"): 8, (200, "BOTTOM"): 9, (200, "UTILITY"): 10
-            }
             team_val = base_p["stats"].get("teamId")
             position_val = base_p["stats"].get("teamPosition")
-            log_participant = role_map.get((team_val, position_val), base_p["stats"].get("participantId", 1))
+            log_participant = ROLE_LOG_MAP.get((team_val, position_val), base_p["stats"].get("participantId", 1))
 
             platform_part, game_id_part = match_id.split('_')
-            log_region = reverse_platform_map.get(platform_part.lower(), platform_part.lower())
+            log_region = REVERSE_PLATFORM_MAP.get(platform_part.lower(), platform_part.lower())
 
             log_url = f"https://www.leagueofgraphs.com/match/{log_region}/{game_id_part}#participant{log_participant}"
             return f"[League of Graphs]({log_url})"
@@ -350,7 +459,14 @@ class Matches(commands.Cog):
             logger.error(f"Failed to generate LoG link for {match_id}: {e}")
             return ""
 
-    async def send_solo_announcement(self, channel: discord.TextChannel, match_id: str, match_data: dict, p: dict):
+    async def send_solo_announcement(
+        self,
+        channel: discord.TextChannel,
+        match_id: str,
+        match_data: dict,
+        p: dict,
+        get_image=None,
+    ):
         game_info = match_data["info"]
         duration_s = parse_mongo_number(game_info.get("gameDuration", 0))
         duration_str = f"{duration_s // 60}m {duration_s % 60}s"
@@ -417,13 +533,23 @@ class Matches(commands.Cog):
         champ_name = stats["championName"]
         role = stats.get("individualPosition") or "UNKNOWN"
 
-        img_bytes = await asyncio.to_thread(make_grouped_champion_images, [(champ_name, role)])
+        if get_image is not None:
+            img_bytes = await get_image([(champ_name, role)])
+        else:
+            img_bytes = await asyncio.to_thread(make_grouped_champion_images, [(champ_name, role)])
         file = discord.File(img_bytes, filename="grouped_champs.png")
         embed.set_thumbnail(url="attachment://grouped_champs.png")
 
         await channel.send(embed=embed, file=file)
 
-    async def send_grouped_announcement(self, channel: discord.TextChannel, match_id: str, match_data: dict, participants: list):
+    async def send_grouped_announcement(
+        self,
+        channel: discord.TextChannel,
+        match_id: str,
+        match_data: dict,
+        participants: list,
+        get_image=None,
+    ):
         game_info = match_data["info"]
 
         duration_s = parse_mongo_number(game_info.get("gameDuration", 0))
@@ -462,13 +588,24 @@ class Matches(commands.Cog):
             footer_val += f"\n{log_link_md}"
         embed.add_field(name="\u200b", value=_truncate(footer_val, 1024), inline=False)
 
-        img_bytes = await asyncio.to_thread(make_grouped_champion_images, image_data)
+        if get_image is not None:
+            img_bytes = await get_image(image_data)
+        else:
+            img_bytes = await asyncio.to_thread(make_grouped_champion_images, image_data)
         file = discord.File(img_bytes, filename="grouped_champs.png")
         embed.set_thumbnail(url="attachment://grouped_champs.png")
 
         await channel.send(embed=embed, file=file)
 
-    async def send_showdown_announcement(self, channel: discord.TextChannel, match_id: str, match_data: dict, team_a: list, team_b: list):
+    async def send_showdown_announcement(
+        self,
+        channel: discord.TextChannel,
+        match_id: str,
+        match_data: dict,
+        team_a: list,
+        team_b: list,
+        get_image=None,
+    ):
         game_info = match_data["info"]
 
         duration_s = parse_mongo_number(game_info.get("gameDuration", 0))
@@ -525,7 +662,10 @@ class Matches(commands.Cog):
             footer_val += f"\n{log_link_md}"
         embed.add_field(name="\u200b", value=_truncate(footer_val, 1024), inline=False)
 
-        img_bytes = await asyncio.to_thread(make_grouped_champion_images, winner_images)
+        if get_image is not None:
+            img_bytes = await get_image(winner_images)
+        else:
+            img_bytes = await asyncio.to_thread(make_grouped_champion_images, winner_images)
         file = discord.File(img_bytes, filename="grouped_champs.png")
         embed.set_thumbnail(url="attachment://grouped_champs.png")
 

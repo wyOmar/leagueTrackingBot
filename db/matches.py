@@ -1,16 +1,56 @@
 from datetime import datetime, timezone, timedelta
 from db.mongo import matches_collection
 
+_PARTICIPANT_SUMMARY_FIELDS = (
+    "puuid",
+    "riotIdGameName",
+    "riotIdTagline",
+    "championName",
+    "championId",
+    "teamId",
+    "teamPosition",
+    "individualPosition",
+    "win",
+    "kills",
+    "deaths",
+    "assists",
+    "gameEndedInEarlySurrender",
+)
+
+_INFO_SUMMARY_FIELDS = (
+    "gameId",
+    "platformId",
+    "queueId",
+    "gameDuration",
+    "gameStartTimestamp",
+    "gameEndTimestamp",
+)
+
+
+def _slim_match_data(match_data: dict) -> dict:
+    """Keep compact match summary fields needed for winrate, KDA, role, and champ pool stats."""
+    info = match_data.get("info") or {}
+    slim_info = {k: info[k] for k in _INFO_SUMMARY_FIELDS if k in info}
+    slim_info["participants"] = [
+        {k: p[k] for k in _PARTICIPANT_SUMMARY_FIELDS if k in p}
+        for p in info.get("participants", [])
+        if isinstance(p, dict)
+    ]
+    return {
+        "metadata": {"matchId": match_data["metadata"]["matchId"]},
+        "info": slim_info,
+    }
+
+
 async def save_match(match_data: dict, tracked_puuids: list[str]) -> bool:
-    """Save a match globally to avoid duplicate processing. Returns True only if newly inserted."""
+    """Save a slim match summary globally to avoid duplicate processing. Returns True only if newly inserted."""
     match_id = match_data["metadata"]["matchId"]
     doc = {
-        **match_data,
+        **_slim_match_data(match_data),
         "tracked_puuids": list(tracked_puuids),
         "match_id": match_id,
         "created_at": datetime.now(timezone.utc),
     }
-    doc.pop("_id", None)
 
     result = await matches_collection.update_one(
         {"_id": match_id},
