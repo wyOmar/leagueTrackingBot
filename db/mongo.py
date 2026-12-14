@@ -14,7 +14,6 @@ verifications_collection = db.pending_verifications
 
 async def setup_indexes():
     """Create necessary DB indexes on bot startup."""
-    await users_collection.create_index("discord_id", unique=True)
     await users_collection.create_index("accounts.puuid")
     await matches_collection.create_index("match_id", unique=True)
     

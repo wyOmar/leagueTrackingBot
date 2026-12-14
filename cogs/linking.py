@@ -6,6 +6,7 @@ import time
 import asyncio
 import aiohttp
 import urllib.parse
+from pymongo.errors import PyMongoError
 
 from utils.riot_client import riot_client
 from db import users, verifications
@@ -186,6 +187,14 @@ class Linking(commands.Cog):
                         
                         await asyncio.sleep(sleep_duration)
                         
+            except PyMongoError as e:
+                logger.error(f"Background verify database error: {e}")
+                error_embed = discord.Embed(
+                    title="Error",
+                    description="❌ A database error occurred while saving your linked account. Please try again later.",
+                    color=discord.Color.red()
+                )
+                return await interaction.edit_original_response(embed=error_embed)
             except Exception as e:
                 logger.error(f"Background verify error: {e}")
                 if attempt == 3:
