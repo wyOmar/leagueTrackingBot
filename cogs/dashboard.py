@@ -4,15 +4,21 @@ import asyncio
 import logging
 from datetime import datetime, timezone
 import json
+from pathlib import Path
 import urllib.parse
 
-from db.guilds import update_config 
+from db.guilds import update_config, get_announced_queue_union
+from db import members as db_members
 from utils.riot_client import riot_client, StreamerModeException
-from db.mongo import users_collection, guilds_collection, members_collection
+from db.mongo import users_collection, guilds_collection
 from config import QUEUE_ID_MAP, PLATFORM_MAP
 from utils.helpers import get_rank_value, format_rank_string
 
 logger = logging.getLogger("DashboardCog")
+
+REVERSE_PLATFORM_MAP = {v: k for k, v in PLATFORM_MAP.items()}
+CHAMPION_JSON_PATH = Path(__file__).resolve().parent.parent / "champion.json"
+
 
 class Dashboard(commands.Cog):
     def __init__(self, bot):
@@ -28,7 +34,7 @@ class Dashboard(commands.Cog):
 
     def load_champion_data(self):
         try:
-            with open("champion.json", "r", encoding="utf-8") as f:
+            with open(CHAMPION_JSON_PATH, "r", encoding="utf-8") as f:
                 champ_data = json.load(f)
             return {
                 int(v["key"]): {"name": v["name"], "id": v["id"]} 
@@ -38,64 +44,63 @@ class Dashboard(commands.Cog):
             logger.warning(f"Could not load champion.json. Error: {e}")
             return {}
 
-    async def check_single_account(self, puuid: str, info: dict) -> tuple[str, str, dict]:
+    def _build_active_data(self, puuid: str, info: dict, game_data: dict, participant: dict) -> dict:
+        """Build active-game payload for a tracked participant and dispatch name changes."""
+        riot_id_str = participant.get("riotId")
+        new_game_name = None
+        new_tag_line = None
+
+        if riot_id_str and "#" in riot_id_str:
+            new_game_name, new_tag_line = riot_id_str.split("#", 1)
+        else:
+            new_game_name = participant.get("riotIdGameName")
+            new_tag_line = participant.get("riotIdTagline")
+
+        if new_game_name and new_tag_line:
+            new_display = f"{new_game_name}#{new_tag_line}"
+            old_display = info.get("display")
+            if old_display and old_display not in ("Unknown#", "Unknown#0000") and old_display != new_display:
+                self.bot.dispatch(
+                    "league_name_change",
+                    info["discord_id"],
+                    puuid,
+                    old_display,
+                    new_game_name,
+                    new_tag_line,
+                    new_display,
+                )
+            info["display"] = new_display
+
+        champ_info = self.champion_data.get(participant["championId"], {"name": "Unknown", "id": "Unknown"})
+        platform_id = (game_data.get("platformId") or info["platform"]).lower()
+
+        return {
+            "discord_id": info["discord_id"],
+            "display": info["display"] or "Unknown#0000",
+            "last_rank": info["last_rank"],
+            "last_lp": info["last_lp"],
+            "game_id": game_data["gameId"],
+            "champion_name": champ_info["name"],
+            "champion_id": champ_info["id"],
+            "platform": platform_id,
+            "queue_id": game_data.get("gameQueueConfigId", 0),
+            "start_time": game_data.get("gameStartTime", 0),
+        }
+
+    async def check_single_account(self, puuid: str, info: dict) -> tuple[str, str, dict, dict | None]:
         """Worker function to check a single account concurrently."""
         platform = info["platform"]
         try:
             game_data = await riot_client.check_active_game(platform, puuid, detect_streamer=True)
             if game_data is None:
-                return "none", puuid, {}
-                
-            participant = next((p for p in game_data["participants"] if p.get("puuid") == puuid), None)
+                return "none", puuid, {}, None
+
+            participant = next((p for p in game_data.get("participants", []) if p.get("puuid") == puuid), None)
             if not participant:
-                return "none", puuid, {}
-                
-            # --- NAME CHANGE DETECTION ---
-            riot_id_str = participant.get("riotId")
-            new_game_name = None
-            new_tag_line = None
-            
-            # Spectator V5 returns a single string like "Name#Tag"
-            if riot_id_str and "#" in riot_id_str:
-                new_game_name, new_tag_line = riot_id_str.split("#", 1)
-            else:
-                # Fallback just in case Riot updates the Spectator API to match the Match API
-                new_game_name = participant.get("riotIdGameName")
-                new_tag_line = participant.get("riotIdTagline")
-            
-            if new_game_name and new_tag_line:
-                new_display = f"{new_game_name}#{new_tag_line}"
-                old_display = info.get("display")
-                
-                # If we have a valid old name, and it differs from the new one, trigger the event
-                if old_display and old_display not in ("Unknown#", "Unknown#0000") and old_display != new_display:
-                    self.bot.dispatch(
-                        "league_name_change", 
-                        info["discord_id"], 
-                        puuid, 
-                        old_display, 
-                        new_game_name, 
-                        new_tag_line, 
-                        new_display
-                    )
-                info["display"] = new_display
-                
-            champ_info = self.champion_data.get(participant["championId"], {"name": "Unknown", "id": "Unknown"})
-            
-            active_data = {
-                "discord_id": info["discord_id"],
-                "display": info["display"] or "Unknown#0000",
-                "last_rank": info["last_rank"],
-                "last_lp": info["last_lp"],
-                "game_id": game_data["gameId"],
-                "champion_name": champ_info["name"], 
-                "champion_id": champ_info["id"],
-                "platform": platform,
-                "queue_id": game_data.get("gameQueueConfigId", 0),
-                "start_time": game_data.get("gameStartTime", 0),
-                "raw_data": game_data 
-            }
-            return "active", puuid, active_data
+                return "none", puuid, {}, None
+
+            active_data = self._build_active_data(puuid, info, game_data, participant)
+            return "active", puuid, active_data, game_data
         except StreamerModeException:
             streamer_data = {
                 "discord_id": info["discord_id"],
@@ -103,18 +108,33 @@ class Dashboard(commands.Cog):
                 "platform": platform,
                 "start_time": int(datetime.now(timezone.utc).timestamp() * 1000)
             }
-            return "streamer", puuid, streamer_data
+            return "streamer", puuid, streamer_data, None
         except Exception as e:
             logger.error(f"Failed to check active game for {puuid}: {e}")
-            return "error", puuid, {}
+            return "error", puuid, {}, None
 
     @tasks.loop(minutes=2)
     async def spectator_poll(self):
         try:
             logger.info("Running scalable spectator heartbeat...")
 
+            all_users, announced_queues = await asyncio.gather(
+                users_collection.find(
+                    {"accounts.0": {"$exists": True}},
+                    {
+                        "accounts.puuid": 1,
+                        "accounts.platform": 1,
+                        "accounts.display": 1,
+                        "accounts.game_name": 1,
+                        "accounts.tag_line": 1,
+                        "accounts.last_rank": 1,
+                        "accounts.last_lp": 1,
+                    },
+                ).to_list(length=None),
+                get_announced_queue_union(),
+            )
+
             all_accounts = {}
-            all_users = await users_collection.find({}).to_list(length=None)
             for user in all_users:
                 discord_id = user["_id"]
                 for acc in user.get("accounts", []):
@@ -136,57 +156,118 @@ class Dashboard(commands.Cog):
 
             new_active_games = {}
             new_streamer_mode_games = {}
-
-            account_items = list(all_accounts.items())
-            chunk_size = 20
+            checked_puuids: set[str] = set()
+            had_errors = False
             matches_cog = self.bot.get_cog("Matches")
 
-            for i in range(0, len(account_items), chunk_size):
-                chunk_items = account_items[i:i + chunk_size]
-                results = await asyncio.gather(
-                    *(self.check_single_account(puuid, info) for puuid, info in chunk_items)
+            def _record_result(status: str, puuid: str, data: dict, raw_game: dict | None):
+                nonlocal had_errors
+                if status == "active":
+                    new_active_games[puuid] = data
+                    if matches_cog:
+                        matches_cog.add_active_game(puuid, data, allowed_queues=announced_queues)
+                    # Short-circuit any tracked teammates present in the same Spectator response
+                    if raw_game:
+                        for p in raw_game.get("participants", []):
+                            teammate_puuid = p.get("puuid")
+                            if (
+                                teammate_puuid
+                                and teammate_puuid != puuid
+                                and teammate_puuid in all_accounts
+                                and teammate_puuid not in new_active_games
+                            ):
+                                teammate_data = self._build_active_data(
+                                    teammate_puuid, all_accounts[teammate_puuid], raw_game, p
+                                )
+                                new_active_games[teammate_puuid] = teammate_data
+                                checked_puuids.add(teammate_puuid)
+                                if matches_cog:
+                                    matches_cog.add_active_game(
+                                        teammate_puuid, teammate_data, allowed_queues=announced_queues
+                                    )
+                elif status == "streamer":
+                    existing = self.streamer_mode_games.get(puuid)
+                    if existing:
+                        data["start_time"] = existing["start_time"]
+                    new_streamer_mode_games[puuid] = data
+                elif status == "error":
+                    had_errors = True
+
+            # Phase 1: check one representative per previously-active game_id to deduplicate premades
+            prev_by_game: dict[tuple[str, int], list[str]] = {}
+            for prev_puuid, prev_data in self.active_games.items():
+                if prev_puuid in all_accounts:
+                    key = (prev_data["platform"], prev_data["game_id"])
+                    prev_by_game.setdefault(key, []).append(prev_puuid)
+
+            phase1_reps = [puuids[0] for puuids in prev_by_game.values() if puuids]
+            if phase1_reps:
+                checked_puuids.update(phase1_reps)
+                phase1_results = await asyncio.gather(
+                    *(self.check_single_account(p, all_accounts[p]) for p in phase1_reps)
                 )
+                for res in phase1_results:
+                    _record_result(*res)
 
-                for status, puuid, data in results:
-                    if status == "active":
-                        new_active_games[puuid] = data
-                        if matches_cog:
-                            matches_cog.add_active_game(puuid, data)
-                    elif status == "streamer":
-                        existing = self.streamer_mode_games.get(puuid)
-                        if existing:
-                            data["start_time"] = existing["start_time"]
-                        new_streamer_mode_games[puuid] = data
-
-                await asyncio.sleep(0.5)
+            # Phase 2: check remaining accounts concurrently (bounded by RiotClient's per-host & global semaphores)
+            remaining = [p for p in all_accounts if p not in checked_puuids]
+            if remaining:
+                phase2_results = await asyncio.gather(
+                    *(self.check_single_account(p, all_accounts[p]) for p in remaining)
+                )
+                for res in phase2_results:
+                    _record_result(*res)
 
             self.active_games = new_active_games
             self.streamer_mode_games = new_streamer_mode_games
+
+            if matches_cog:
+                live_match_keys = {
+                    f"{g['platform'].upper()}_{g['game_id']}"
+                    for g in new_active_games.values()
+                    if g.get("platform") and g.get("game_id")
+                }
+                matches_cog.sync_live_games(live_match_keys, had_errors=had_errors)
+
             await self.update_all_dashboards()
         except Exception:
             logger.exception("Unhandled error in spectator_poll; will retry next cycle.")
 
     async def update_all_dashboards(self):
         guild_configs = await guilds_collection.find(
-            {"dashboard_channel_id": {"$ne": None}}
+            {"dashboard_channel_id": {"$ne": None}},
+            {"dashboard_channel_id": 1, "dashboard_message_id": 1},
         ).to_list(length=None)
+        if not guild_configs:
+            return
+
+        # Pre-resolve channels and collect all (guild_id, discord_id) pairs for one batched member lookup
+        guild_entries = []
+        member_doc_ids: list[str] = []
         for guild_config in guild_configs:
+            guild_id = int(guild_config["_id"])
+            channel = self.bot.get_channel(guild_config["dashboard_channel_id"])
+            if not channel:
+                continue
+            guild_entries.append((guild_id, channel, guild_config.get("dashboard_message_id")))
+            for game in self.active_games.values():
+                if channel.guild.get_member(int(game["discord_id"])):
+                    member_doc_ids.append(f"{guild_id}_{game['discord_id']}")
+            for streamer in self.streamer_mode_games.values():
+                if channel.guild.get_member(int(streamer["discord_id"])):
+                    member_doc_ids.append(f"{guild_id}_{streamer['discord_id']}")
+
+        member_settings_map = await db_members.get_settings_bulk(member_doc_ids)
+
+        async def _update_one(guild_id: int, channel, dashboard_message_id):
             try:
-                guild_id = int(guild_config["_id"])
-                channel_id = guild_config["dashboard_channel_id"]
-                dashboard_message_id = guild_config.get("dashboard_message_id")
-
-                channel = self.bot.get_channel(channel_id)
-                if not channel:
-                    continue
-
                 visible_games = []
                 visible_streamers = []
 
                 for puuid, game in self.active_games.items():
                     if not channel.guild.get_member(int(game["discord_id"])):
                         continue
-                    member_setting = await members_collection.find_one({"_id": f"{guild_id}_{game['discord_id']}"})
+                    member_setting = member_settings_map.get(f"{guild_id}_{game['discord_id']}")
                     if not member_setting or (
                         member_setting.get("enabled", True)
                         and (member_setting.get("account_visibility") or {}).get(puuid, True)
@@ -196,7 +277,7 @@ class Dashboard(commands.Cog):
                 for puuid, streamer in self.streamer_mode_games.items():
                     if not channel.guild.get_member(int(streamer["discord_id"])):
                         continue
-                    member_setting = await members_collection.find_one({"_id": f"{guild_id}_{streamer['discord_id']}"})
+                    member_setting = member_settings_map.get(f"{guild_id}_{streamer['discord_id']}")
                     if not member_setting or (
                         member_setting.get("enabled", True)
                         and (member_setting.get("account_visibility") or {}).get(puuid, True)
@@ -205,7 +286,9 @@ class Dashboard(commands.Cog):
 
                 await self.send_or_update_dashboard(guild_id, channel, dashboard_message_id, visible_games, visible_streamers)
             except Exception:
-                logger.exception(f"Failed updating dashboard for guild {guild_config.get('_id')}")
+                logger.exception(f"Failed updating dashboard for guild {guild_id}")
+
+        await asyncio.gather(*(_update_one(gid, ch, mid) for gid, ch, mid in guild_entries))
 
     async def send_or_update_dashboard(self, guild_id, channel, dashboard_message_id, games, streamers):
         emoji_map = getattr(self.bot, "app_emojis", {})
@@ -219,7 +302,7 @@ class Dashboard(commands.Cog):
         if not games and not streamers:
             description = f"_No tracked accounts are currently in a game._{footer}"
         else:
-            reverse_platform_map = {v: k for k, v in PLATFORM_MAP.items()}
+            reverse_platform_map = REVERSE_PLATFORM_MAP
             
             grouped_games_dict = {}
             for g in games:

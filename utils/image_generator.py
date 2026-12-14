@@ -1,5 +1,6 @@
 import io
 import logging
+import threading
 from pathlib import Path
 from PIL import Image
 
@@ -9,34 +10,61 @@ ASSETS_DIR = Path(__file__).resolve().parent.parent / "assets"
 CHAMPION_ASSETS_DIR = ASSETS_DIR / "champion"
 ICON_ASSETS_DIR = ASSETS_DIR / "icons"
 PORTRAIT_SIZE = (120, 120)
+ROLE_ICON_SIZE = (int(PORTRAIT_SIZE[0] * 0.35), int(PORTRAIT_SIZE[1] * 0.35))
+
+_ROLE_MAP = {
+    "TOP": "Top",
+    "JUNGLE": "Jungle",
+    "MIDDLE": "Middle",
+    "BOTTOM": "Bottom",
+    "UTILITY": "Support",
+}
+
+_CACHE_LOCK = threading.Lock()
+_CHAMPION_INDEX: dict[str, Path] | None = None
+_ROLE_ICON_CACHE: dict[str, Image.Image | None] = {}
+
+
+def _get_champion_index() -> dict[str, Path]:
+    global _CHAMPION_INDEX
+    if _CHAMPION_INDEX is None:
+        with _CACHE_LOCK:
+            if _CHAMPION_INDEX is None:
+                index: dict[str, Path] = {}
+                if CHAMPION_ASSETS_DIR.is_dir():
+                    for entry in CHAMPION_ASSETS_DIR.iterdir():
+                        if entry.is_file():
+                            index[entry.name.lower()] = entry
+                _CHAMPION_INDEX = index
+    return _CHAMPION_INDEX
 
 
 def _find_champion_asset(champion_name: str | None) -> Path | None:
     if not champion_name:
         return None
-    direct = CHAMPION_ASSETS_DIR / f"{champion_name}.png"
-    if direct.exists():
-        return direct
-    if CHAMPION_ASSETS_DIR.is_dir():
-        target = f"{champion_name.lower()}.png"
-        for entry in CHAMPION_ASSETS_DIR.iterdir():
-            if entry.name.lower() == target:
-                return entry
-    return None
+    return _get_champion_index().get(f"{champion_name.lower()}.png")
+
+
+def _get_role_icon(role_file: str) -> Image.Image | None:
+    if role_file in _ROLE_ICON_CACHE:
+        return _ROLE_ICON_CACHE[role_file]
+    with _CACHE_LOCK:
+        if role_file in _ROLE_ICON_CACHE:
+            return _ROLE_ICON_CACHE[role_file]
+        role_path = ICON_ASSETS_DIR / f"{role_file}_icon.png"
+        if not role_path.exists():
+            _ROLE_ICON_CACHE[role_file] = None
+            return None
+        with Image.open(role_path) as im:
+            role_img = im.convert("RGBA").resize(ROLE_ICON_SIZE, Image.Resampling.LANCZOS)
+        _ROLE_ICON_CACHE[role_file] = role_img
+        return role_img
 
 
 def make_champion_with_role_icon(champion_name: str, role: str | None) -> Image.Image:
     """Overlays a role icon onto a champion portrait. Returns a 120x120 PIL Image object."""
-    role_map = {
-        "TOP": "Top",
-        "JUNGLE": "Jungle",
-        "MIDDLE": "Middle",
-        "BOTTOM": "Bottom",
-        "UTILITY": "Support"
-    }
-
     try:
-        role_file = role_map.get((role or "").upper())
+        role_file = _ROLE_MAP.get((role or "").upper())
         champ_path = _find_champion_asset(champion_name)
 
         if champ_path is not None:
@@ -48,15 +76,10 @@ def make_champion_with_role_icon(champion_name: str, role: str | None) -> Image.
             base_img = Image.new("RGBA", PORTRAIT_SIZE, (40, 40, 40, 255))
 
         if role_file:
-            role_path = ICON_ASSETS_DIR / f"{role_file}_icon.png"
-            if role_path.exists():
-                with Image.open(role_path) as im:
-                    role_img = im.convert("RGBA")
-                role_size = (int(base_img.width * 0.35), int(base_img.height * 0.35))
-                role_img = role_img.resize(role_size, Image.Resampling.LANCZOS)
+            role_img = _get_role_icon(role_file)
+            if role_img is not None:
                 offset = (base_img.width - role_img.width, base_img.height - role_img.height)
                 base_img.paste(role_img, offset, role_img)
-                role_img.close()
 
         return base_img
 
@@ -98,7 +121,7 @@ def make_grouped_champion_images(players_data: list[tuple[str, str | None]]) -> 
         fallback = Image.new("RGBA", PORTRAIT_SIZE, (40, 40, 40, 255))
         out_bytes = io.BytesIO()
         try:
-            fallback.save(out_bytes, format="PNG")
+            fallback.save(out_bytes, format="PNG", compress_level=1)
         finally:
             fallback.close()
         out_bytes.seek(0)
@@ -130,7 +153,7 @@ def make_grouped_champion_images(players_data: list[tuple[str, str | None]]) -> 
                     img_idx += 1
 
         out_bytes = io.BytesIO()
-        combined_img.save(out_bytes, format="PNG")
+        combined_img.save(out_bytes, format="PNG", compress_level=1)
         out_bytes.seek(0)
         return out_bytes
     finally:

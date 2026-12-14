@@ -5,13 +5,46 @@ import logging
 import time
 import asyncio
 import aiohttp
+import pymongo
 from pymongo.errors import PyMongoError
 
 from utils.riot_client import riot_client
+from utils.interactions import gateway_latency_ms, log_interaction_timing, run_with_defer_fallback
 from db import users, verifications
 from config import PLATFORM_MAP
 
 logger = logging.getLogger("LinkingCog")
+
+STARTER_ICON_NAMES: dict[int, str] = {
+    1: "Blue Minion Hammer Time Icon",
+    2: "Blue Cannon Minion Icon",
+    3: "Blue Minion Caster Icon",
+    4: "Blue Mountain Icon",
+    5: "Blue Super Minion Icon",
+    6: "Ole Paw Icon",
+    7: "Debonair Rose Icon",
+    8: "Ancient Golem Icon",
+    9: "Daggers Icon",
+    10: "Winged Sword Icon",
+    11: "Lizard Elder Icon",
+    12: "Fully Stacked Mejai's Icon",
+    13: "Red Cannon Minion Icon",
+    14: "Red Siege Minion Icon",
+    15: "Red Bruiser Minion Icon",
+    16: "Red Caster Minion Icon",
+    17: "Red Super Minion Icon",
+    18: "Mix Mix Icon",
+    19: "Targon Icon",
+    20: "Shurima Icon",
+    21: "Tree of Life Icon",
+    22: "Revive Icon",
+    23: "Lil' Sprout Icon",
+    24: "Spike Shield Icon",
+    25: "Level One Critter Icon",
+    26: "Level Two Critter Icon",
+    27: "Wraith Icon",
+    28: "Tibbers Icon",
+}
 
 
 def _account_display(acc: dict) -> str:
@@ -65,13 +98,12 @@ class VerificationView(discord.ui.View):
 class Linking(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
-        self.ddragon_version = "14.5.1"  # Fallback just in case the API is down
-        self.icon_names: dict[int, str] = {}
+        self.ddragon_version = "16.24.1"  # Fallback just in case the API is down
         self.active_polls: dict[int, asyncio.Task] = {}
 
     async def cog_load(self):
-        """Fetches the latest DataDragon version and caches starter icon names on startup."""
-        timeout = aiohttp.ClientTimeout(total=10)
+        """Fetches the latest DataDragon version on startup without blocking on CommunityDragon."""
+        timeout = aiohttp.ClientTimeout(total=5)
         try:
             async with aiohttp.ClientSession(timeout=timeout) as session:
                 async with session.get("https://ddragon.leagueoflegends.com/api/versions.json") as resp:
@@ -80,7 +112,6 @@ class Linking(commands.Cog):
                         if versions:
                             self.ddragon_version = versions[0]
                             logger.info(f"Loaded DataDragon version for icons: {self.ddragon_version}")
-                await self._load_icon_names(session)
         except Exception as e:
             logger.error(f"Failed to initialize LinkingCog metadata: {e}")
 
@@ -89,26 +120,8 @@ class Linking(commands.Cog):
             task.cancel()
         self.active_polls.clear()
 
-    async def _load_icon_names(self, session: aiohttp.ClientSession):
-        url = "https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default/v1/summoner-icons.json"
-        try:
-            async with session.get(url) as response:
-                if response.status == 200:
-                    data = await response.json()
-                    self.icon_names = {
-                        icon["id"]: icon.get("title", "Unknown Icon")
-                        for icon in data
-                        if isinstance(icon, dict) and icon.get("id") in range(1, 29)
-                    }
-        except Exception as e:
-            logger.error(f"Failed to fetch icon names: {e}")
-
-    async def get_icon_name(self, icon_id: int) -> str:
-        if not self.icon_names:
-            timeout = aiohttp.ClientTimeout(total=10)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                await self._load_icon_names(session)
-        return self.icon_names.get(icon_id, f"Starter Icon #{icon_id}")
+    def get_icon_name(self, icon_id: int) -> str:
+        return STARTER_ICON_NAMES.get(icon_id, f"Starter Icon #{icon_id}")
 
     def cancel_active_poll(self, user_id: int):
         old_task = self.active_polls.pop(user_id, None)
@@ -173,17 +186,19 @@ class Linking(commands.Cog):
                     await asyncio.sleep(30)
 
                 # Confirm the challenge wasn't cancelled while sleeping
-                if not await verifications.get_challenge_by_id(challenge_id):
+                if not await verifications.get_challenge_by_id(challenge_id, projection={"_id": 1}):
                     return
 
                 summoner_data = await riot_client.get_summoner_by_puuid(challenge["platform"], challenge["puuid"])
                 current_icon = summoner_data.get("profileIconId")
 
                 if current_icon == challenge["target_icon_id"]:
-                    rank_result = await riot_client.get_rank(challenge["platform"], challenge["puuid"])
+                    rank_result, existing_owner = await asyncio.gather(
+                        riot_client.get_rank(challenge["platform"], challenge["puuid"]),
+                        users.get_user_by_puuid(challenge["puuid"], projection={"_id": 1}),
+                    )
                     rank_str, lp = rank_result if rank_result is not None else ("Unranked", 0)
 
-                    existing_owner = await users.get_user_by_puuid(challenge["puuid"])
                     display_str = f"{challenge['game_name']}#{challenge['tag_line']}"
                     account_data = {
                         "puuid": challenge["puuid"],
@@ -203,7 +218,7 @@ class Linking(commands.Cog):
                         old_owner_id = int(existing_owner["_id"])
                         try:
                             await users.remove_account(old_owner_id, challenge["puuid"])
-                            old_user = await self.bot.fetch_user(old_owner_id)
+                            old_user = self.bot.get_user(old_owner_id) or await self.bot.fetch_user(old_owner_id)
                             if old_user:
                                 steal_embed = discord.Embed(
                                     title="⚠️ Account Unlinked",
@@ -318,57 +333,84 @@ class Linking(commands.Cog):
     ])
     @app_commands.checks.cooldown(1, 60.0, key=lambda i: i.user.id) 
     async def link(self, interaction: discord.Interaction, riot_id: str, region: app_commands.Choice[str]):
-        await interaction.response.defer(ephemeral=True)
-        
+        started = time.perf_counter()
+        gw_ms = gateway_latency_ms(interaction)
+
         if "#" not in riot_id:
-            return await interaction.followup.send("❌ Invalid Riot ID format. Please use `Name#Tag`.")
-            
+            await interaction.response.send_message(
+                "❌ Invalid Riot ID format. Please use `Name#Tag`.", ephemeral=True
+            )
+            log_interaction_timing("/account link", interaction, started, gw_ms, deferred=False)
+            return
+
         game_name, tag_line = riot_id.split("#", 1)
         game_name = game_name.strip()
         tag_line = tag_line.strip()
         if not game_name or not tag_line:
-            return await interaction.followup.send("❌ Invalid Riot ID format. Both name and tag are required (e.g. `Faker#SKT`).")
-        
+            await interaction.response.send_message(
+                "❌ Invalid Riot ID format. Both name and tag are required (e.g. `Faker#SKT`).",
+                ephemeral=True,
+            )
+            log_interaction_timing("/account link", interaction, started, gw_ms, deferred=False)
+            return
+
+        await interaction.response.defer(ephemeral=True)
+
         reg_val = region.value
         platform = PLATFORM_MAP.get(reg_val)
 
         try:
             MAX_ACCOUNTS = 15
-            user_doc = await users.get_user(interaction.user.id)
-            if user_doc and len(user_doc.get("accounts", [])) >= MAX_ACCOUNTS:
-                return await interaction.followup.send(
-                    f"❌ You have reached the maximum limit of **{MAX_ACCOUNTS}** linked accounts. "
-                    f"Please use `/account remove` to unbind an old account before adding a new one."
-                )
+            user_res, puuid_res = await asyncio.gather(
+                users.get_user(interaction.user.id, projection={"accounts.puuid": 1}),
+                riot_client.get_puuid("euw", game_name, tag_line, interactive=True),
+                return_exceptions=True,
+            )
 
-            puuid = await riot_client.get_puuid("euw", game_name, tag_line)
-            
+            if isinstance(user_res, Exception):
+                raise user_res
+            user_doc = user_res
+            existing_accounts = user_doc.get("accounts", []) if user_doc else []
+            if len(existing_accounts) >= MAX_ACCOUNTS:
+                await interaction.followup.send(
+                    f"❌ You have reached the maximum limit of **{MAX_ACCOUNTS}** linked accounts. "
+                    f"Please use `/account remove` to unbind an old account before adding a new one.",
+                    ephemeral=True,
+                )
+                log_interaction_timing("/account link", interaction, started, gw_ms, deferred=True)
+                return
+
+            if isinstance(puuid_res, Exception):
+                raise puuid_res
+            puuid = puuid_res
+
+            if any(acc.get("puuid") == puuid for acc in existing_accounts):
+                await interaction.followup.send("✅ You have already linked this account!", ephemeral=True)
+                log_interaction_timing("/account link", interaction, started, gw_ms, deferred=True)
+                return
+
             try:
-                summoner_data = await riot_client.get_summoner_by_puuid(platform, puuid)
+                summoner_data = await riot_client.get_summoner_by_puuid(platform, puuid, interactive=True)
             except Exception as e:
                 logger.warning(f"PUUID found, but error on regional platform {platform}: {e}")
-                return await interaction.followup.send(
+                await interaction.followup.send(
                     f"❌ We found **{game_name}#{tag_line}**, but they don't seem to have a League of Legends profile in the **{region.name}** region. "
-                    f"Did you select the wrong region?"
+                    f"Did you select the wrong region?",
+                    ephemeral=True,
                 )
-            
-            if user_doc:
-                for acc in user_doc.get("accounts", []):
-                    if acc.get("puuid") == puuid:
-                        return await interaction.followup.send("✅ You have already linked this account!")
+                log_interaction_timing("/account link", interaction, started, gw_ms, deferred=True)
+                return
 
             notice_text = ""
             self.cancel_active_poll(interaction.user.id)
-            deleted_count = await verifications.delete_user_challenges(interaction.user.id)
+            current_icon = summoner_data.get("profileIconId") if isinstance(summoner_data, dict) else None
+            deleted_count, target_icon, challenge_id = await verifications.replace_user_challenge(
+                interaction.user.id, puuid, reg_val, platform, game_name, tag_line, exclude_icon=current_icon
+            )
             if deleted_count > 0:
                 notice_text = "⚠️ *Your previous pending verification has been cancelled.*\n\n"
 
-            current_icon = summoner_data.get("profileIconId") if isinstance(summoner_data, dict) else None
-            target_icon, challenge_id = await verifications.create_challenge(
-                interaction.user.id, puuid, reg_val, platform, game_name, tag_line, exclude_icon=current_icon
-            )
-            
-            icon_name = await self.get_icon_name(target_icon)
+            icon_name = self.get_icon_name(target_icon)
             expire_time = int(time.time()) + 600
             
             embed = discord.Embed(
@@ -385,42 +427,75 @@ class Linking(commands.Cog):
             embed.set_thumbnail(url=f"https://ddragon.leagueoflegends.com/cdn/{self.ddragon_version}/img/profileicon/{target_icon}.png")
             
             view = VerificationView(self, interaction.user.id, challenge_id)
-            await interaction.followup.send(embed=embed, view=view)
+            await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+            log_interaction_timing("/account link", interaction, started, gw_ms, deferred=True)
             
         except PyMongoError as e:
             logger.error(f"Database error during /account link for {riot_id}: {e}")
-            await interaction.followup.send("❌ A database error occurred. Please try again later.")
+            await interaction.followup.send("❌ A database error occurred. Please try again later.", ephemeral=True)
         except Exception as e:
             logger.error(f"Link error for {riot_id}: {e}")
-            await interaction.followup.send("❌ Could not find that Riot ID. Make sure it's spelled correctly and the region is right.")
+            await interaction.followup.send("❌ Could not find that Riot ID. Make sure it's spelled correctly and the region is right.", ephemeral=True)
 
 
     @account_group.command(name="remove", description="Remove a linked League account")
     @app_commands.describe(account="Select the account to remove")
     async def remove(self, interaction: discord.Interaction, account: str):
-        await interaction.response.defer(ephemeral=True)
-        
-        user_doc = await users.get_user(interaction.user.id)
-        if not user_doc or not user_doc.get("accounts"):
-            return await interaction.followup.send("❌ You don't have any linked accounts.")
-            
-        target_acc = next((acc for acc in user_doc["accounts"] if acc.get("puuid") == account), None)
-        
+        started = time.perf_counter()
+        gw_ms = gateway_latency_ms(interaction)
+
+        (had_accounts, target_acc), deferred = await run_with_defer_fallback(
+            interaction,
+            users.remove_account_and_return(interaction.user.id, account),
+            ephemeral=True,
+        )
+
+        if not had_accounts:
+            msg = "❌ You don't have any linked accounts."
+            if deferred:
+                await interaction.followup.send(msg, ephemeral=True)
+            else:
+                await interaction.response.send_message(msg, ephemeral=True)
+            log_interaction_timing("/account remove", interaction, started, gw_ms, deferred=deferred)
+            return
+
         if not target_acc:
-            return await interaction.followup.send("❌ Could not find that account. Please select one from the autocomplete list.")
-            
-        await users.remove_account(interaction.user.id, account)
-        
+            msg = "❌ Could not find that account. Please select one from the autocomplete list."
+            if deferred:
+                await interaction.followup.send(msg, ephemeral=True)
+            else:
+                await interaction.response.send_message(msg, ephemeral=True)
+            log_interaction_timing("/account remove", interaction, started, gw_ms, deferred=deferred)
+            return
+
         embed = discord.Embed(
             title="Account Removed",
             description=f"✅ Successfully removed **{_account_display(target_acc)}** from your linked accounts.",
             color=discord.Color.green()
         )
-        await interaction.followup.send(embed=embed)
+        if deferred:
+            await interaction.followup.send(embed=embed, ephemeral=True)
+        else:
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+        log_interaction_timing("/account remove", interaction, started, gw_ms, deferred=deferred)
 
     @remove.autocomplete("account")
     async def autocomplete_account(self, interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
-        user_doc = await users.get_user(interaction.user.id)
+        try:
+            with pymongo.timeout(2.0):
+                user_doc = await users.get_user(
+                    interaction.user.id,
+                    projection={
+                        "_id": 0,
+                        "accounts.puuid": 1,
+                        "accounts.display": 1,
+                        "accounts.game_name": 1,
+                        "accounts.tag_line": 1,
+                    },
+                )
+        except PyMongoError:
+            return []
+
         if not user_doc or not user_doc.get("accounts"):
             return []
             

@@ -1,8 +1,16 @@
+import asyncio
 from motor.motor_asyncio import AsyncIOMotorClient
 from config import settings
 
-# Initialize the async MongoDB client
-client = AsyncIOMotorClient(settings.MONGO_URI)
+# Initialize the async MongoDB client with warm pool & bounded timeouts
+client = AsyncIOMotorClient(
+    settings.MONGO_URI,
+    minPoolSize=4,
+    maxPoolSize=20,
+    serverSelectionTimeoutMS=5000,
+    connectTimeoutMS=5000,
+    compressors=["zlib"],
+)
 db = client[settings.MONGO_DB_NAME]
 
 # Collections
@@ -14,14 +22,24 @@ verifications_collection = db.pending_verifications
 
 async def setup_indexes():
     """Create necessary DB indexes on bot startup."""
-    existing_user_indexes = await users_collection.index_information()
-    if "discord_id_1" in existing_user_indexes:
-        await users_collection.drop_index("discord_id_1")
+    existing_user_indexes, existing_match_indexes = await asyncio.gather(
+        users_collection.index_information(),
+        matches_collection.index_information(),
+    )
 
-    await users_collection.create_index("accounts.puuid")
-    await members_collection.create_index("guild_id")
-    await matches_collection.create_index("match_id", unique=True)
-    await verifications_collection.create_index("discord_id")
-    
-    # TTL Index for pending verifications (expires after 600 seconds / 10 mins)
-    await verifications_collection.create_index("expires_at", expireAfterSeconds=0)
+    drop_ops = []
+    if "discord_id_1" in existing_user_indexes:
+        drop_ops.append(users_collection.drop_index("discord_id_1"))
+    # _id on matches is already match_id, so a separate unique match_id index is redundant
+    if "match_id_1" in existing_match_indexes:
+        drop_ops.append(matches_collection.drop_index("match_id_1"))
+    if drop_ops:
+        await asyncio.gather(*drop_ops)
+
+    await asyncio.gather(
+        users_collection.create_index("accounts.puuid"),
+        members_collection.create_index("guild_id"),
+        verifications_collection.create_index("discord_id"),
+        # TTL Index for pending verifications (expires after 600 seconds / 10 mins)
+        verifications_collection.create_index("expires_at", expireAfterSeconds=0),
+    )

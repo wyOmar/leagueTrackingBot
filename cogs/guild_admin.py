@@ -2,9 +2,11 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 import logging
+import time
 
 from db import guilds
 from config import QUEUE_ID_MAP
+from utils.interactions import gateway_latency_ms, log_interaction_timing, run_with_defer_fallback
 
 logger = logging.getLogger("GuildAdminCog")
 
@@ -54,10 +56,16 @@ class QueueSelect(discord.ui.Select):
         )
 
     async def callback(self, interaction: discord.Interaction):
-        await interaction.response.defer()
+        started = time.perf_counter()
+        gw_ms = gateway_latency_ms(interaction)
         selected_ids = [int(v) for v in self.values]
-        await guilds.update_config(self.view.guild_id, {"announced_queue_ids": selected_ids})
-        await self.view.refresh_view(interaction)
+        new_config, deferred = await run_with_defer_fallback(
+            interaction,
+            guilds.update_config(self.view.guild_id, {"announced_queue_ids": selected_ids}),
+            thinking=False,
+        )
+        await self.view.refresh_view(interaction, new_config, deferred=deferred)
+        log_interaction_timing("admin:queue_select", interaction, started, gw_ms, deferred=deferred)
 
 
 class AdminConfigView(discord.ui.View):
@@ -83,31 +91,48 @@ class AdminConfigView(discord.ui.View):
             return False
         return True
 
-    async def refresh_view(self, interaction: discord.Interaction):
+    async def refresh_view(
+        self,
+        interaction: discord.Interaction,
+        new_config: dict,
+        *,
+        deferred: bool = False,
+    ):
         self.stop()
-        new_config = await guilds.get_config(self.guild_id)
         embed = build_config_embed(interaction.guild, new_config)
         new_view = AdminConfigView(self.guild_id, new_config)
-        
-        if interaction.response.is_done():
+
+        if deferred or interaction.response.is_done():
             await interaction.edit_original_response(embed=embed, view=new_view)
         else:
             await interaction.response.edit_message(embed=embed, view=new_view)
 
     @discord.ui.select(cls=discord.ui.ChannelSelect, placeholder="Select Dashboard Channel...", channel_types=[discord.ChannelType.text], row=0)
     async def select_dash(self, interaction: discord.Interaction, select: discord.ui.ChannelSelect):
-        await interaction.response.defer()
-        await guilds.update_config(
-            self.guild_id,
-            {"dashboard_channel_id": select.values[0].id, "dashboard_message_id": None},
+        started = time.perf_counter()
+        gw_ms = gateway_latency_ms(interaction)
+        new_config, deferred = await run_with_defer_fallback(
+            interaction,
+            guilds.update_config(
+                self.guild_id,
+                {"dashboard_channel_id": select.values[0].id, "dashboard_message_id": None},
+            ),
+            thinking=False,
         )
-        await self.refresh_view(interaction)
+        await self.refresh_view(interaction, new_config, deferred=deferred)
+        log_interaction_timing("admin:select_dash", interaction, started, gw_ms, deferred=deferred)
 
     @discord.ui.select(cls=discord.ui.ChannelSelect, placeholder="Select Match Results Channel...", channel_types=[discord.ChannelType.text], row=1)
     async def select_ann(self, interaction: discord.Interaction, select: discord.ui.ChannelSelect):
-        await interaction.response.defer()
-        await guilds.update_config(self.guild_id, {"announcement_channel_id": select.values[0].id})
-        await self.refresh_view(interaction)
+        started = time.perf_counter()
+        gw_ms = gateway_latency_ms(interaction)
+        new_config, deferred = await run_with_defer_fallback(
+            interaction,
+            guilds.update_config(self.guild_id, {"announcement_channel_id": select.values[0].id}),
+            thinking=False,
+        )
+        await self.refresh_view(interaction, new_config, deferred=deferred)
+        log_interaction_timing("admin:select_ann", interaction, started, gw_ms, deferred=deferred)
 
 
 class OnboardingView(discord.ui.View):
@@ -155,14 +180,13 @@ class OnboardingView(discord.ui.View):
             ann_ch = await guild.create_text_channel('league-matches', topic="Post-game match results and scoreboards.")
 
             # Update DB with new channel IDs
-            await guilds.update_config(self.guild_id, {
+            new_config = await guilds.update_config(self.guild_id, {
                 "dashboard_channel_id": dash_ch.id,
                 "dashboard_message_id": None,
                 "announcement_channel_id": ann_ch.id
             })
             saved = True
 
-            new_config = await guilds.get_config(self.guild_id)
             embed = build_config_embed(guild, new_config)
             view = AdminConfigView(self.guild_id, new_config)
             await interaction.edit_original_response(content="✅ **Setup Complete! Channels created.**", embed=embed, view=view)
@@ -176,9 +200,9 @@ class OnboardingView(discord.ui.View):
                         except discord.HTTPException:
                             pass
             # FALLBACK: Bot lacks permissions. Drop them into the manual setup with a warning.
-            new_config = await guilds.get_config(self.guild_id)
-            embed = build_config_embed(guild, new_config)
-            view = AdminConfigView(self.guild_id, new_config)
+            fallback_config = await guilds.get_config(self.guild_id) if saved else self.config
+            embed = build_config_embed(guild, fallback_config)
+            view = AdminConfigView(self.guild_id, fallback_config)
             await interaction.edit_original_response(
                 content="⚠️ **I don't have the `Manage Channels` or `Manage Roles` permissions needed to create channels.**\nNo worries, you can manually select existing channels below!\n\n*(🚨 **Important:** Ensure I have `Send Messages`, `View Channel`, and `Embed Links` permissions in the channels you choose!)*", 
                 embed=embed, 
@@ -194,9 +218,9 @@ class OnboardingView(discord.ui.View):
                         except discord.HTTPException:
                             pass
             logger.error(f"Failed to create channels for guild {guild.id}: {e}")
-            new_config = await guilds.get_config(self.guild_id)
-            embed = build_config_embed(guild, new_config)
-            view = AdminConfigView(self.guild_id, new_config)
+            fallback_config = await guilds.get_config(self.guild_id) if saved else self.config
+            embed = build_config_embed(guild, fallback_config)
+            view = AdminConfigView(self.guild_id, fallback_config)
             await interaction.edit_original_response(
                 content="❌ **An unexpected error occurred while creating channels.** Please select existing channels below instead.",
                 embed=embed,
@@ -205,16 +229,17 @@ class OnboardingView(discord.ui.View):
 
     @discord.ui.button(label="I'll Use Existing Channels", style=discord.ButtonStyle.secondary, emoji="🛠️")
     async def btn_manual(self, interaction: discord.Interaction, button: discord.ui.Button):
+        started = time.perf_counter()
+        gw_ms = gateway_latency_ms(interaction)
         self.stop()
-        await interaction.response.defer()
-        new_config = await guilds.get_config(self.guild_id)
-        embed = build_config_embed(interaction.guild, new_config)
-        view = AdminConfigView(self.guild_id, new_config)
-        await interaction.edit_original_response(
+        embed = build_config_embed(interaction.guild, self.config)
+        view = AdminConfigView(self.guild_id, self.config)
+        await interaction.response.edit_message(
             content="✅ **Manual Setup**\nPlease select your existing channels below.\n\n*(🚨 **Important:** Ensure the bot has `Send Messages`, `View Channel`, and `Embed Links` permissions in the selected channels!)*", 
             embed=embed, 
             view=view
         )
+        log_interaction_timing("admin:btn_manual", interaction, started, gw_ms, deferred=False)
 
 
 class GuildAdmin(commands.Cog):
@@ -240,12 +265,17 @@ class GuildAdmin(commands.Cog):
     @app_commands.default_permissions(manage_guild=True)
     @app_commands.checks.has_permissions(manage_guild=True)
     async def admin_config(self, interaction: discord.Interaction):
+        started = time.perf_counter()
+        gw_ms = gateway_latency_ms(interaction)
         if not interaction.guild:
             return await interaction.response.send_message("❌ This command can only be used inside a server.", ephemeral=True)
 
-        await interaction.response.defer(ephemeral=True)
-        config = await guilds.get_config(interaction.guild_id)
-        
+        config, deferred = await run_with_defer_fallback(
+            interaction,
+            guilds.get_config(interaction.guild_id),
+            ephemeral=True,
+        )
+
         # Check if this is a first-time setup (no channels assigned)
         if not config.get('dashboard_channel_id') and not config.get('announcement_channel_id'):
             embed = discord.Embed(
@@ -256,12 +286,16 @@ class GuildAdmin(commands.Cog):
                 color=discord.Color.brand_green()
             )
             view = OnboardingView(interaction.guild_id, config)
-            await interaction.followup.send(embed=embed, view=view, ephemeral=True)
         else:
             # Drop straight into standard config panel
             embed = build_config_embed(interaction.guild, config)
             view = AdminConfigView(interaction.guild_id, config)
+
+        if deferred:
             await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+        else:
+            await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+        log_interaction_timing("/admin", interaction, started, gw_ms, deferred=deferred)
 
 
 async def setup(bot):

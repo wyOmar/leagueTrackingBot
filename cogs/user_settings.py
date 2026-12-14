@@ -1,11 +1,14 @@
+import asyncio
 import discord
 from discord import app_commands
 from discord.ext import commands
 import logging
+import time
 from urllib.parse import quote
 
 from db import users, members, guilds 
 from utils.helpers import get_rank_value, format_rank_string
+from utils.interactions import gateway_latency_ms, log_interaction_timing, run_with_defer_fallback
 
 logger = logging.getLogger("UserSettingsCog")
 
@@ -126,21 +129,37 @@ class AccountVisibilitySelect(discord.ui.Select):
         )
 
     async def callback(self, interaction: discord.Interaction):
-        await interaction.response.defer()
+        started = time.perf_counter()
+        gw_ms = gateway_latency_ms(interaction)
         visible_puuids = set(self.values)
         visibility_map = {opt.value: (opt.value in visible_puuids) for opt in self.options}
-        await members.set_account_visibilities(self.view.guild_id, self.view.user.id, visibility_map)
-        await self.view.refresh_view(interaction)
+        member_config, deferred = await run_with_defer_fallback(
+            interaction,
+            members.set_account_visibilities(self.view.guild_id, self.view.user.id, visibility_map),
+            thinking=False,
+        )
+        await self.view.refresh_view(interaction, member_config, deferred=deferred)
+        log_interaction_timing("accounts:visibility_select", interaction, started, gw_ms, deferred=deferred)
 
 
 class UserSettingsView(discord.ui.View):
     """The interactive dashboard for user settings."""
-    def __init__(self, user: discord.User, guild_id: int, guild_name: str, user_accounts: list, member_config: dict, client: discord.Client):
+    def __init__(
+        self,
+        user: discord.User,
+        guild_id: int,
+        guild_name: str,
+        user_accounts: list,
+        member_config: dict,
+        guild_config: dict,
+        client: discord.Client,
+    ):
         super().__init__(timeout=900)
         self.user = user
         self.guild_id = guild_id
         self.guild_name = guild_name
         self.user_accounts = user_accounts
+        self.guild_config = guild_config
         self.client = client
         
         self.is_tracked = member_config.get("enabled", True)
@@ -169,37 +188,53 @@ class UserSettingsView(discord.ui.View):
             self.toggle_global.label = "Server Tracking: PAUSED"
             self.toggle_global.style = discord.ButtonStyle.secondary
 
-    async def refresh_view(self, interaction: discord.Interaction):
+    async def refresh_view(
+        self,
+        interaction: discord.Interaction,
+        member_config: dict,
+        *,
+        deferred: bool = False,
+    ):
         self.stop()
-        user_doc = await users.get_user(self.user.id)
-        fresh_accounts = user_doc.get("accounts", []) if user_doc else []
-        member_config = await members.get_settings(self.guild_id, self.user.id)
-        guild_config = await guilds.get_config(self.guild_id)
         emoji_map = getattr(self.client, "app_emojis", {})
-        
-        new_view = UserSettingsView(self.user, self.guild_id, self.guild_name, fresh_accounts, member_config, self.client)
-        
+
+        new_view = UserSettingsView(
+            self.user,
+            self.guild_id,
+            self.guild_name,
+            self.user_accounts,
+            member_config,
+            self.guild_config,
+            self.client,
+        )
+
         embed = build_settings_embed(
             self.user,
-            self.guild_name, 
-            new_view.is_tracked, 
-            fresh_accounts, 
+            self.guild_name,
+            new_view.is_tracked,
+            self.user_accounts,
             new_view.account_visibility,
-            guild_config,
-            emoji_map
+            self.guild_config,
+            emoji_map,
         )
-        
-        if interaction.response.is_done():
+
+        if deferred or interaction.response.is_done():
             await interaction.edit_original_response(embed=embed, view=new_view)
         else:
             await interaction.response.edit_message(embed=embed, view=new_view)
 
     @discord.ui.button(row=0)
     async def toggle_global(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.defer()
+        started = time.perf_counter()
+        gw_ms = gateway_latency_ms(interaction)
         new_state = not self.is_tracked
-        await members.set_global_toggle(self.guild_id, self.user.id, new_state)
-        await self.refresh_view(interaction)
+        member_config, deferred = await run_with_defer_fallback(
+            interaction,
+            members.set_global_toggle(self.guild_id, self.user.id, new_state),
+            thinking=False,
+        )
+        await self.refresh_view(interaction, member_config, deferred=deferred)
+        log_interaction_timing("accounts:toggle_global", interaction, started, gw_ms, deferred=deferred)
 
 
 class UserSettings(commands.Cog):
@@ -209,17 +244,40 @@ class UserSettings(commands.Cog):
     @app_commands.command(name="accounts", description="Open your personal accounts and tracking dashboard")
     @app_commands.guild_only()
     async def accounts_dashboard(self, interaction: discord.Interaction):
+        started = time.perf_counter()
+        gw_ms = gateway_latency_ms(interaction)
         if not interaction.guild:
             return await interaction.response.send_message("❌ This command can only be used inside a server.", ephemeral=True)
 
-        await interaction.response.defer(ephemeral=True)
-        user_doc = await users.get_user(interaction.user.id)
+        async def _load_dashboard():
+            return await asyncio.gather(
+                users.get_user(
+                    interaction.user.id,
+                    projection={
+                        "accounts.puuid": 1,
+                        "accounts.display": 1,
+                        "accounts.region": 1,
+                        "accounts.game_name": 1,
+                        "accounts.tag_line": 1,
+                        "accounts.last_rank": 1,
+                        "accounts.last_lp": 1,
+                    },
+                ),
+                members.get_settings(interaction.guild_id, interaction.user.id),
+                guilds.get_config(
+                    interaction.guild_id,
+                    projection={"dashboard_channel_id": 1, "announcement_channel_id": 1},
+                ),
+            )
+
+        (user_doc, member_config, guild_config), deferred = await run_with_defer_fallback(
+            interaction,
+            _load_dashboard(),
+            ephemeral=True,
+        )
         user_accounts = user_doc.get("accounts", []) if user_doc else []
-        
-        member_config = await members.get_settings(interaction.guild_id, interaction.user.id)
-        guild_config = await guilds.get_config(interaction.guild_id)
         emoji_map = getattr(self.bot, "app_emojis", {})
-        
+
         embed = build_settings_embed(
             interaction.user,
             interaction.guild.name,
@@ -227,12 +285,24 @@ class UserSettings(commands.Cog):
             user_accounts,
             member_config.get("account_visibility", {}),
             guild_config,
-            emoji_map 
+            emoji_map,
         )
-        
-        view = UserSettingsView(interaction.user, interaction.guild_id, interaction.guild.name, user_accounts, member_config, interaction.client)
-        
-        await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+
+        view = UserSettingsView(
+            interaction.user,
+            interaction.guild_id,
+            interaction.guild.name,
+            user_accounts,
+            member_config,
+            guild_config,
+            interaction.client,
+        )
+
+        if deferred:
+            await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+        else:
+            await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+        log_interaction_timing("/accounts", interaction, started, gw_ms, deferred=deferred)
 
 
 async def setup(bot):
