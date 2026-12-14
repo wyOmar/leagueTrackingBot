@@ -5,7 +5,6 @@ import logging
 import time
 import asyncio
 import aiohttp
-import urllib.parse
 from pymongo.errors import PyMongoError
 
 from utils.riot_client import riot_client
@@ -14,36 +13,38 @@ from config import PLATFORM_MAP
 
 logger = logging.getLogger("LinkingCog")
 
-async def get_icon_name(icon_id: int) -> str:
-    """Fetches the official in-client searchable name of the profile icon from CommunityDragon."""
-    url = "https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default/v1/summoner-icons.json"
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url) as response:
-                if response.status == 200:
-                    data = await response.json()
-                    for icon in data:
-                        if icon["id"] == icon_id:
-                            return icon.get("title", "Unknown Icon")
-    except Exception as e:
-        logger.error(f"Failed to fetch icon name: {e}")
-    return "Unknown Icon"
+
+def _account_display(acc: dict) -> str:
+    return acc.get("display") or f"{acc.get('game_name', 'Unknown')}#{acc.get('tag_line', '')}"
 
 
 class VerificationView(discord.ui.View):
     """Interactive button view to start the background verification."""
-    def __init__(self, cog):
+    def __init__(self, cog: "Linking", user_id: int, challenge_id: str):
         super().__init__(timeout=600)  # 10 minute timeout
         self.cog = cog
+        self.user_id = user_id
+        self.challenge_id = challenge_id
+        self._started = False
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("❌ This verification belongs to another user.", ephemeral=True)
+            return False
+        return True
 
     @discord.ui.button(label="Done - Start Verification", style=discord.ButtonStyle.success, emoji="✅")
     async def done_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if self._started:
+            return await interaction.response.defer()
+        self._started = True
+        self.stop()
         self.clear_items()
         
         embed = interaction.message.embeds[0]
         
         # Remove the old instructions once they click Done
-        if "Once changed, click **Done**" in embed.description:
+        if embed.description and "Once changed, click **Done**" in embed.description:
             embed.description = embed.description.split("Once changed, click **Done**")[0].strip()
             
         embed.color = discord.Color.gold()
@@ -58,77 +59,131 @@ class VerificationView(discord.ui.View):
         )
         
         await interaction.response.edit_message(embed=embed, view=self)
-        
-        interaction.client.loop.create_task(
-            self.cog.background_poll(interaction, interaction.user.id, embed)
-        )
+        self.cog.start_background_poll(interaction, interaction.user.id, self.challenge_id, embed)
 
 
 class Linking(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.ddragon_version = "14.5.1"  # Fallback just in case the API is down
+        self.icon_names: dict[int, str] = {}
+        self.active_polls: dict[int, asyncio.Task] = {}
 
     async def cog_load(self):
-        """Fetches the latest DataDragon version when the cog starts."""
+        """Fetches the latest DataDragon version and caches starter icon names on startup."""
+        timeout = aiohttp.ClientTimeout(total=10)
         try:
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
                 async with session.get("https://ddragon.leagueoflegends.com/api/versions.json") as resp:
                     if resp.status == 200:
                         versions = await resp.json()
-                        self.ddragon_version = versions[0]
-                        logger.info(f"Loaded DataDragon version for icons: {self.ddragon_version}")
+                        if versions:
+                            self.ddragon_version = versions[0]
+                            logger.info(f"Loaded DataDragon version for icons: {self.ddragon_version}")
+                await self._load_icon_names(session)
         except Exception as e:
-            logger.error(f"Failed to fetch DDragon version: {e}")
+            logger.error(f"Failed to initialize LinkingCog metadata: {e}")
+
+    async def cog_unload(self):
+        for task in list(self.active_polls.values()):
+            task.cancel()
+        self.active_polls.clear()
+
+    async def _load_icon_names(self, session: aiohttp.ClientSession):
+        url = "https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default/v1/summoner-icons.json"
+        try:
+            async with session.get(url) as response:
+                if response.status == 200:
+                    data = await response.json()
+                    self.icon_names = {
+                        icon["id"]: icon.get("title", "Unknown Icon")
+                        for icon in data
+                        if isinstance(icon, dict) and icon.get("id") in range(1, 29)
+                    }
+        except Exception as e:
+            logger.error(f"Failed to fetch icon names: {e}")
+
+    async def get_icon_name(self, icon_id: int) -> str:
+        if not self.icon_names:
+            timeout = aiohttp.ClientTimeout(total=10)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                await self._load_icon_names(session)
+        return self.icon_names.get(icon_id, f"Starter Icon #{icon_id}")
+
+    def cancel_active_poll(self, user_id: int):
+        old_task = self.active_polls.pop(user_id, None)
+        if old_task and not old_task.done():
+            old_task.cancel()
+
+    def start_background_poll(self, interaction: discord.Interaction, user_id: int, challenge_id: str, embed: discord.Embed):
+        self.cancel_active_poll(user_id)
+        task = asyncio.create_task(self.background_poll(interaction, user_id, challenge_id, embed))
+        self.active_polls[user_id] = task
+
+        def _cleanup(t: asyncio.Task):
+            if self.active_polls.get(user_id) is t:
+                self.active_polls.pop(user_id, None)
+
+        task.add_done_callback(_cleanup)
+
+    async def _safe_edit_response(self, interaction: discord.Interaction, **kwargs):
+        try:
+            await interaction.edit_original_response(**kwargs)
+        except discord.HTTPException as e:
+            logger.debug(f"Could not edit ephemeral verification message: {e}")
 
     account_group = app_commands.Group(name="account", description="Manage your linked League accounts")
 
     async def cog_app_command_error(self, interaction: discord.Interaction, error: app_commands.AppCommandError):
         if isinstance(error, app_commands.CommandOnCooldown):
-            await interaction.response.send_message(
-                f"⏳ Please wait **{error.retry_after:.0f} seconds** before starting another verification.", 
-                ephemeral=True
-            )
+            msg = f"⏳ Please wait **{error.retry_after:.0f} seconds** before starting another verification."
         else:
-            logger.error(f"Linking Cog Error: {error}")
+            logger.exception(f"Linking Cog Error: {error}")
+            msg = "❌ Something went wrong while processing your request. Please try again later."
 
-    async def background_poll(self, interaction: discord.Interaction, user_id: int, embed: discord.Embed):
+        if interaction.response.is_done():
+            await interaction.followup.send(msg, ephemeral=True)
+        else:
+            await interaction.response.send_message(msg, ephemeral=True)
+
+    async def background_poll(self, interaction: discord.Interaction, user_id: int, challenge_id: str, embed: discord.Embed):
         """Background task that polls Riot 3 times."""
-        challenge = await verifications.get_challenge(user_id)
+        try:
+            challenge = await verifications.get_challenge_by_id(challenge_id)
+        except PyMongoError as e:
+            logger.error(f"Background verify database error fetching challenge: {e}")
+            error_embed = discord.Embed(
+                title="Error",
+                description="❌ A database error occurred while loading your verification challenge. Please try again later.",
+                color=discord.Color.red()
+            )
+            return await self._safe_edit_response(interaction, embed=error_embed)
+
         if not challenge:
-            return 
-            
+            expired_embed = discord.Embed(
+                title="Verification Expired",
+                description="❌ This verification challenge expired or was replaced by a newer `/account link` request. Please run `/account link` again.",
+                color=discord.Color.red()
+            )
+            return await self._safe_edit_response(interaction, embed=expired_embed)
+
         for attempt in range(1, 4):
             try:
                 if attempt == 1:
                     await asyncio.sleep(30)
-                    
+
+                # Confirm the challenge wasn't cancelled while sleeping
+                if not await verifications.get_challenge_by_id(challenge_id):
+                    return
+
                 summoner_data = await riot_client.get_summoner_by_puuid(challenge["platform"], challenge["puuid"])
                 current_icon = summoner_data.get("profileIconId")
-                
-                if current_icon == challenge["target_icon_id"]:
-                    rank_str, lp = await riot_client.get_rank(challenge["platform"], challenge["puuid"])
-                    
-                    existing_owner = await users.get_user_by_puuid(challenge["puuid"])
-                    if existing_owner and str(existing_owner["_id"]) != str(user_id):
-                        old_owner_id = int(existing_owner["_id"])
-                        await users.remove_account(old_owner_id, challenge["puuid"])
-                        try:
-                            old_user = await self.bot.fetch_user(old_owner_id)
-                            if old_user:
-                                steal_embed = discord.Embed(
-                                    title="⚠️ Account Unlinked",
-                                    description=(
-                                        f"Your linked League of Legends account **{challenge['game_name']}#{challenge['tag_line']}** "
-                                        f"was verified and claimed by another Discord user.\n\n"
-                                        f"It has been removed from your profile."
-                                    ),
-                                    color=discord.Color.orange()
-                                )
-                                await old_user.send(embed=steal_embed)
-                        except (discord.Forbidden, discord.HTTPException):
-                            pass
 
+                if current_icon == challenge["target_icon_id"]:
+                    rank_result = await riot_client.get_rank(challenge["platform"], challenge["puuid"])
+                    rank_str, lp = rank_result if rank_result is not None else ("Unranked", 0)
+
+                    existing_owner = await users.get_user_by_puuid(challenge["puuid"])
                     display_str = f"{challenge['game_name']}#{challenge['tag_line']}"
                     account_data = {
                         "puuid": challenge["puuid"],
@@ -140,10 +195,34 @@ class Linking(commands.Cog):
                         "last_rank": rank_str,
                         "last_lp": lp
                     }
-                    
+
+                    # Link to the new owner BEFORE unlinking any previous owner so DB failures cannot destroy existing links
                     await users.add_account(user_id, account_data)
-                    await verifications.delete_challenge(challenge["_id"])
-                    
+
+                    if existing_owner and str(existing_owner["_id"]) != str(user_id):
+                        old_owner_id = int(existing_owner["_id"])
+                        try:
+                            await users.remove_account(old_owner_id, challenge["puuid"])
+                            old_user = await self.bot.fetch_user(old_owner_id)
+                            if old_user:
+                                steal_embed = discord.Embed(
+                                    title="⚠️ Account Unlinked",
+                                    description=(
+                                        f"Your linked League of Legends account **{display_str}** "
+                                        f"was verified and claimed by another Discord user.\n\n"
+                                        f"It has been removed from your profile."
+                                    ),
+                                    color=discord.Color.orange()
+                                )
+                                await old_user.send(embed=steal_embed)
+                        except (PyMongoError, discord.Forbidden, discord.HTTPException) as e:
+                            logger.warning(f"Post-claim cleanup for previous owner {old_owner_id} failed: {e}")
+
+                    try:
+                        await verifications.delete_challenge(challenge["_id"])
+                    except PyMongoError as e:
+                        logger.warning(f"Failed to delete completed challenge {challenge['_id']}: {e}")
+
                     success_embed = discord.Embed(
                         title="Account Linked!",
                         description=(
@@ -153,28 +232,33 @@ class Linking(commands.Cog):
                         ),
                         color=discord.Color.green()
                     )
-                    return await interaction.edit_original_response(embed=success_embed)
+                    await self._safe_edit_response(interaction, embed=success_embed)
+                    return
 
                 else:
                     if attempt == 3:
-                        await verifications.delete_challenge(challenge["_id"])
+                        try:
+                            await verifications.delete_challenge(challenge["_id"])
+                        except PyMongoError as e:
+                            logger.warning(f"Failed to delete timed-out challenge {challenge['_id']}: {e}")
                         fail_embed = discord.Embed(
                             title="Verification Failed",
                             description=(
-                                f"❌ **Polling timeout.** We checked for 9 minutes but Riot's servers didn't update to the correct icon.\n\n"
+                                f"❌ **Polling timeout.** We checked 3 times but Riot's servers didn't update to the correct icon.\n\n"
                                 f"Please ensure you saved the profile icon change in your client and try `/account link` again later."
                             ),
                             color=discord.Color.red()
                         )
-                        return await interaction.edit_original_response(embed=fail_embed)
+                        await self._safe_edit_response(interaction, embed=fail_embed)
+                        return
                     else:
                         now = time.time()
                         next_check_stamp = int((now + 180) // 60) * 60
-                        sleep_duration = max(next_check_stamp - now, 60) 
-                        
+                        sleep_duration = max(next_check_stamp - now, 60)
+
                         embed.color = discord.Color.orange()
                         embed.set_field_at(
-                            index=len(embed.fields) - 1, 
+                            index=len(embed.fields) - 1,
                             name="⏳ Verification Pending",
                             value=(
                                 f"⚠️ **Icon mismatch.**\n"
@@ -183,10 +267,12 @@ class Linking(commands.Cog):
                             ),
                             inline=False
                         )
-                        await interaction.edit_original_response(embed=embed)
-                        
+                        await self._safe_edit_response(interaction, embed=embed)
+
                         await asyncio.sleep(sleep_duration)
-                        
+
+            except asyncio.CancelledError:
+                raise
             except PyMongoError as e:
                 logger.error(f"Background verify database error: {e}")
                 error_embed = discord.Embed(
@@ -194,16 +280,18 @@ class Linking(commands.Cog):
                     description="❌ A database error occurred while saving your linked account. Please try again later.",
                     color=discord.Color.red()
                 )
-                return await interaction.edit_original_response(embed=error_embed)
+                await self._safe_edit_response(interaction, embed=error_embed)
+                return
             except Exception as e:
                 logger.error(f"Background verify error: {e}")
                 if attempt == 3:
                     error_embed = discord.Embed(
-                        title="Error", 
-                        description="❌ A network error occurred while talking to Riot's servers. Please try again later.", 
+                        title="Error",
+                        description="❌ A network error occurred while talking to Riot's servers. Please try again later.",
                         color=discord.Color.red()
                     )
-                    return await interaction.edit_original_response(embed=error_embed)
+                    await self._safe_edit_response(interaction, embed=error_embed)
+                    return
                 else:
                     await asyncio.sleep(180)
 
@@ -238,6 +326,8 @@ class Linking(commands.Cog):
         game_name, tag_line = riot_id.split("#", 1)
         game_name = game_name.strip()
         tag_line = tag_line.strip()
+        if not game_name or not tag_line:
+            return await interaction.followup.send("❌ Invalid Riot ID format. Both name and tag are required (e.g. `Faker#SKT`).")
         
         reg_val = region.value
         platform = PLATFORM_MAP.get(reg_val)
@@ -251,15 +341,12 @@ class Linking(commands.Cog):
                     f"Please use `/account remove` to unbind an old account before adding a new one."
                 )
 
-            safe_game_name = urllib.parse.quote(game_name)
-            safe_tag_line = urllib.parse.quote(tag_line)
-            
-            puuid = await riot_client.get_puuid("euw", safe_game_name, safe_tag_line)
+            puuid = await riot_client.get_puuid("euw", game_name, tag_line)
             
             try:
-                await riot_client.get_summoner_by_puuid(platform, puuid)
+                summoner_data = await riot_client.get_summoner_by_puuid(platform, puuid)
             except Exception as e:
-                logger.warning(f"PUUID found, but 404 on regional platform {platform}: {e}")
+                logger.warning(f"PUUID found, but error on regional platform {platform}: {e}")
                 return await interaction.followup.send(
                     f"❌ We found **{game_name}#{tag_line}**, but they don't seem to have a League of Legends profile in the **{region.name}** region. "
                     f"Did you select the wrong region?"
@@ -271,16 +358,17 @@ class Linking(commands.Cog):
                         return await interaction.followup.send("✅ You have already linked this account!")
 
             notice_text = ""
-            existing_challenge = await verifications.get_challenge(interaction.user.id)
-            if existing_challenge:
-                await verifications.delete_challenge(existing_challenge["_id"])
+            self.cancel_active_poll(interaction.user.id)
+            deleted_count = await verifications.delete_user_challenges(interaction.user.id)
+            if deleted_count > 0:
                 notice_text = "⚠️ *Your previous pending verification has been cancelled.*\n\n"
 
-            target_icon = await verifications.create_challenge(
-                interaction.user.id, puuid, reg_val, platform, game_name, tag_line
+            current_icon = summoner_data.get("profileIconId") if isinstance(summoner_data, dict) else None
+            target_icon, challenge_id = await verifications.create_challenge(
+                interaction.user.id, puuid, reg_val, platform, game_name, tag_line, exclude_icon=current_icon
             )
             
-            icon_name = await get_icon_name(target_icon)
+            icon_name = await self.get_icon_name(target_icon)
             expire_time = int(time.time()) + 600
             
             embed = discord.Embed(
@@ -296,9 +384,12 @@ class Linking(commands.Cog):
             )
             embed.set_thumbnail(url=f"https://ddragon.leagueoflegends.com/cdn/{self.ddragon_version}/img/profileicon/{target_icon}.png")
             
-            view = VerificationView(self)
+            view = VerificationView(self, interaction.user.id, challenge_id)
             await interaction.followup.send(embed=embed, view=view)
             
+        except PyMongoError as e:
+            logger.error(f"Database error during /account link for {riot_id}: {e}")
+            await interaction.followup.send("❌ A database error occurred. Please try again later.")
         except Exception as e:
             logger.error(f"Link error for {riot_id}: {e}")
             await interaction.followup.send("❌ Could not find that Riot ID. Make sure it's spelled correctly and the region is right.")
@@ -322,7 +413,7 @@ class Linking(commands.Cog):
         
         embed = discord.Embed(
             title="Account Removed",
-            description=f"✅ Successfully removed **{target_acc['display']}** from your linked accounts.",
+            description=f"✅ Successfully removed **{_account_display(target_acc)}** from your linked accounts.",
             color=discord.Color.green()
         )
         await interaction.followup.send(embed=embed)
@@ -334,9 +425,15 @@ class Linking(commands.Cog):
             return []
             
         choices = []
+        seen = set()
         for acc in user_doc["accounts"]:
-            if current.lower() in acc["display"].lower():
-                choices.append(app_commands.Choice(name=acc["display"], value=acc["puuid"]))
+            puuid = acc.get("puuid")
+            if not puuid or puuid in seen:
+                continue
+            seen.add(puuid)
+            disp = _account_display(acc)
+            if current.lower() in disp.lower():
+                choices.append(app_commands.Choice(name=disp[:100], value=puuid))
                 
         return choices[:25]
 

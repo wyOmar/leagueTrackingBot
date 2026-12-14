@@ -94,6 +94,7 @@ class AccountVisibilitySelect(discord.ui.Select):
     """Multi-select dropdown to quickly toggle specific accounts."""
     def __init__(self, user_accounts: list, account_visibility: dict):
         options = []
+        seen_puuids = set()
         
         sorted_accounts = sorted(
             user_accounts, 
@@ -103,12 +104,15 @@ class AccountVisibilitySelect(discord.ui.Select):
         
         for acc in sorted_accounts:
             puuid = acc.get("puuid")
+            if not puuid or puuid in seen_puuids:
+                continue
+            seen_puuids.add(puuid)
             is_visible = account_visibility.get(puuid, True)
             
             options.append(discord.SelectOption(
-                label=acc.get("display", "Unknown"),
+                label=acc.get("display", "Unknown")[:100],
                 value=puuid,
-                description=f"Region: {acc.get('region', 'na').upper()} | Rank: {acc.get('last_rank', 'Unranked')}",
+                description=f"Region: {acc.get('region', 'na').upper()} | Rank: {acc.get('last_rank', 'Unranked')}"[:100],
                 emoji="🎮",
                 default=is_visible  
             ))
@@ -122,20 +126,17 @@ class AccountVisibilitySelect(discord.ui.Select):
         )
 
     async def callback(self, interaction: discord.Interaction):
-        visible_puuids = self.values
-        
-        for opt in self.options:
-            puuid = opt.value
-            is_enabled = puuid in visible_puuids
-            await members.set_account_toggle(interaction.guild_id, interaction.user.id, puuid, is_enabled)
-            
+        await interaction.response.defer()
+        visible_puuids = set(self.values)
+        visibility_map = {opt.value: (opt.value in visible_puuids) for opt in self.options}
+        await members.set_account_visibilities(self.view.guild_id, self.view.user.id, visibility_map)
         await self.view.refresh_view(interaction)
 
 
 class UserSettingsView(discord.ui.View):
     """The interactive dashboard for user settings."""
     def __init__(self, user: discord.User, guild_id: int, guild_name: str, user_accounts: list, member_config: dict, client: discord.Client):
-        super().__init__(timeout=None)
+        super().__init__(timeout=900)
         self.user = user
         self.guild_id = guild_id
         self.guild_name = guild_name
@@ -147,8 +148,18 @@ class UserSettingsView(discord.ui.View):
         
         self.update_global_button()
         
-        if self.user_accounts:
-            self.add_item(AccountVisibilitySelect(self.user_accounts, self.account_visibility))
+        valid_accounts = [acc for acc in self.user_accounts if acc.get("puuid")]
+        if valid_accounts:
+            self.add_item(AccountVisibilitySelect(valid_accounts, self.account_visibility))
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user.id or interaction.guild_id != self.guild_id:
+            await interaction.response.send_message(
+                "❌ This settings panel belongs to another session. Run `/accounts` to open your own.",
+                ephemeral=True,
+            )
+            return False
+        return True
 
     def update_global_button(self):
         if self.is_tracked:
@@ -159,29 +170,33 @@ class UserSettingsView(discord.ui.View):
             self.toggle_global.style = discord.ButtonStyle.secondary
 
     async def refresh_view(self, interaction: discord.Interaction):
+        self.stop()
+        user_doc = await users.get_user(self.user.id)
+        fresh_accounts = user_doc.get("accounts", []) if user_doc else []
         member_config = await members.get_settings(self.guild_id, self.user.id)
         guild_config = await guilds.get_config(self.guild_id)
         emoji_map = getattr(self.client, "app_emojis", {})
         
-        new_view = UserSettingsView(self.user, self.guild_id, self.guild_name, self.user_accounts, member_config, self.client)
+        new_view = UserSettingsView(self.user, self.guild_id, self.guild_name, fresh_accounts, member_config, self.client)
         
         embed = build_settings_embed(
             self.user,
             self.guild_name, 
             new_view.is_tracked, 
-            self.user_accounts, 
+            fresh_accounts, 
             new_view.account_visibility,
             guild_config,
             emoji_map
         )
         
         if interaction.response.is_done():
-            await interaction.message.edit(embed=embed, view=new_view)
+            await interaction.edit_original_response(embed=embed, view=new_view)
         else:
             await interaction.response.edit_message(embed=embed, view=new_view)
 
-    @discord.ui.button(custom_id="toggle_global_tracking", row=0)
+    @discord.ui.button(row=0)
     async def toggle_global(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
         new_state = not self.is_tracked
         await members.set_global_toggle(self.guild_id, self.user.id, new_state)
         await self.refresh_view(interaction)
@@ -192,7 +207,12 @@ class UserSettings(commands.Cog):
         self.bot = bot
 
     @app_commands.command(name="accounts", description="Open your personal accounts and tracking dashboard")
+    @app_commands.guild_only()
     async def accounts_dashboard(self, interaction: discord.Interaction):
+        if not interaction.guild:
+            return await interaction.response.send_message("❌ This command can only be used inside a server.", ephemeral=True)
+
+        await interaction.response.defer(ephemeral=True)
         user_doc = await users.get_user(interaction.user.id)
         user_accounts = user_doc.get("accounts", []) if user_doc else []
         
@@ -212,7 +232,7 @@ class UserSettings(commands.Cog):
         
         view = UserSettingsView(interaction.user, interaction.guild_id, interaction.guild.name, user_accounts, member_config, interaction.client)
         
-        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+        await interaction.followup.send(embed=embed, view=view, ephemeral=True)
 
 
 async def setup(bot):

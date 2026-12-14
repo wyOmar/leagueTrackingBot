@@ -34,17 +34,27 @@ async def set_global_toggle(guild_id: int, discord_id: int, enabled: bool):
 
 async def set_account_toggle(guild_id: int, discord_id: int, puuid: str, enabled: bool):
     """Toggle visibility for a specific account in this guild."""
+    await set_account_visibilities(guild_id, discord_id, {puuid: enabled})
+
+async def set_account_visibilities(guild_id: int, discord_id: int, visibility_map: dict[str, bool]):
+    """Update visibility for multiple accounts in a single DB write."""
+    if not visibility_map:
+        return
     doc_id = f"{guild_id}_{discord_id}"
+    now = datetime.now(timezone.utc)
+    set_fields = {
+        "guild_id": str(guild_id),
+        "discord_id": str(discord_id),
+        "updated_at": now,
+    }
+    for puuid, enabled in visibility_map.items():
+        set_fields[f"account_visibility.{puuid}"] = enabled
+
     await members_collection.update_one(
         {"_id": doc_id},
         {
-            "$set": {
-                "guild_id": str(guild_id),
-                "discord_id": str(discord_id),
-                f"account_visibility.{puuid}": enabled,
-                "updated_at": datetime.now(timezone.utc)
-            },
-            "$setOnInsert": {"created_at": datetime.now(timezone.utc), "enabled": True}
+            "$set": set_fields,
+            "$setOnInsert": {"created_at": now, "enabled": True}
         },
         upsert=True
     )

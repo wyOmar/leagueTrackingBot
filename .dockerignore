@@ -1,4 +1,9 @@
 .git
 .env
-__pycache__/
-*.pyc
+.env.*
+**/__pycache__
+**/*.pyc
+venv/
+.venv/
+assets/champion/
+champion.json
