@@ -3,20 +3,59 @@ name: Deploy Bot to vps
 on:
   push:
     branches:
-      - main 
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
 
 jobs:
-  deploy:
+  check:
     runs-on: ubuntu-latest
-    
+    timeout-minutes: 10
     steps:
-      - name: Deploy to Server via SSH
-        uses: appleboy/ssh-action@v1.0.3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          host: ${{ secrets.SERVER_IP }}
-          username: deploy-bot
-          key: ${{ secrets.SSH_PRIVATE_KEY }}
-          script: |
-            cd /home/deploy-bot/leagueTrackingBot
-            git pull origin main
-            docker compose up -d --build
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - name: Compile
+        run: python -m compileall -q .
+
+  deploy:
+    needs: check
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      id-token: write # Lets Tailscale verify this job, so no Tailscale key is stored here
+    steps:
+      - name: Join the tailnet
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          audience: ${{ secrets.TS_AUDIENCE }}
+          tags: tag:ci
+          ping: ${{ secrets.DEPLOY_HOST }}
+
+      # The server ignores the command and only reads the commit. See deploy/README.md.
+      - name: Deploy
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_HOST_KEY: ${{ secrets.DEPLOY_HOST_KEY }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          umask 077
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy
+          printf 'leaguebot %s\n' "$DEPLOY_HOST_KEY" > ~/.ssh/deploy_known_hosts
+          ssh -T -p 2222 -i ~/.ssh/deploy \
+            -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=20 \
+            -o ServerAliveInterval=15 -o StrictHostKeyChecking=yes \
+            -o HostKeyAlias=leaguebot -o UserKnownHostsFile=~/.ssh/deploy_known_hosts \
+            "deploy-bot@$DEPLOY_HOST" "$GITHUB_SHA"
