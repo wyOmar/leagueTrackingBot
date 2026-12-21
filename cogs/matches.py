@@ -5,10 +5,12 @@ from collections import OrderedDict
 import io
 import logging
 import time
+from datetime import datetime, timezone
 from urllib.parse import quote
 
 from utils.riot_client import riot_client
 from db.mongo import users_collection, guilds_collection
+from db import active_games as db_active_games
 from db import matches as db_matches
 from db import members as db_members
 from db import users
@@ -123,8 +125,42 @@ class Matches(commands.Cog):
             elif not had_errors and info.get("disappeared_at") is None:
                 info["disappeared_at"] = now
 
+    async def _persist_new_games(self):
+        new_games = {k: v for k, v in self.active_games.items() if not v.get("persisted")}
+        if not new_games:
+            return
+        try:
+            await db_active_games.save_active_games(new_games)
+            for info in new_games.values():
+                info["persisted"] = True
+        except Exception as e:
+            logger.warning(f"Failed to persist active games; will retry next poll: {e}")
+
+    async def _restore_active_games(self):
+        """Reload games tracked before a restart. Ones that already ended are announced on the next poll."""
+        try:
+            docs = await db_active_games.load_active_games()
+        except Exception as e:
+            logger.error(f"Failed to restore active games: {e}")
+            return
+        now = datetime.now(timezone.utc)
+        for doc in docs:
+            age = (now - doc["added_at"].replace(tzinfo=timezone.utc)).total_seconds()
+            self.active_games.setdefault(doc["_id"], {
+                "game_id": doc["game_id"],
+                "platform": doc["platform"],
+                "queue_id": doc["queue_id"],
+                "puuids": doc["puuids"],
+                "added_at": time.monotonic() - age,
+                "disappeared_at": None,
+                "persisted": True,
+            })
+        if docs:
+            logger.info(f"Restored {len(docs)} active game(s) from before restart.")
+
     @tasks.loop(seconds=45)
     async def match_history_poll(self):
+        await self._persist_new_games()
         now = time.monotonic()
         to_remove_keys: list[str] = []
         to_poll: list[tuple[str, dict]] = []
@@ -193,6 +229,11 @@ class Matches(commands.Cog):
 
         for match_key in to_remove_keys:
             self.active_games.pop(match_key, None)
+        if to_remove_keys:
+            try:
+                await db_active_games.delete_active_games(to_remove_keys)
+            except Exception as e:
+                logger.warning(f"Failed to delete finished games: {e}")
 
     async def process_and_announce_match(self, match_id: str, match_data: dict):
         queue_id = match_data["info"]["queueId"]
@@ -233,10 +274,9 @@ class Matches(commands.Cog):
             self._mark_announced(match_id)
             return
 
-        is_new_match = await db_matches.save_match(match_data, tracked_puuids)
-        self._mark_announced(match_id)
-        if not is_new_match:
-            logger.info(f"Match {match_id} already saved in DB. Skipping duplicate announcement.")
+        if not await db_matches.save_match(match_data, tracked_puuids):
+            self._mark_announced(match_id)
+            logger.info(f"Match {match_id} already announced. Skipping duplicate announcement.")
             return
 
         # Check for Riot ID name changes for all tracked participants
@@ -332,9 +372,25 @@ class Matches(commands.Cog):
 
             tp["streak"] = streak_count if (streak_count is not None and streak_count >= MIN_STREAK_DISPLAY) else None
 
-        if rank_updates:
-            await users.bulk_update_account_ranks(rank_updates)
+        await self._announce_to_guilds(match_id, match_data, tracked_participants, guild_configs)
 
+        # Anything raising above is retried on the next poll. From here the messages are out, so never
+        # retry. Ranks are saved last because a retry needs the old ones to compute the LP change.
+        self._mark_announced(match_id)
+        try:
+            await db_matches.mark_match_announced(match_id)
+            if rank_updates:
+                await users.bulk_update_account_ranks(rank_updates)
+        except Exception as e:
+            logger.error(f"Failed to finalize announced match {match_id}: {e}")
+
+    async def _announce_to_guilds(
+        self,
+        match_id: str,
+        match_data: dict,
+        tracked_participants: list[dict],
+        guild_configs: list[dict],
+    ):
         if not guild_configs:
             return
 
@@ -743,6 +799,7 @@ class Matches(commands.Cog):
     @match_history_poll.before_loop
     async def before_poll(self):
         await self.bot.wait_until_ready()
+        await self._restore_active_games()
 
 async def setup(bot):
     await bot.add_cog(Matches(bot))
