@@ -16,6 +16,22 @@ _PARTICIPANT_SUMMARY_FIELDS = (
     "deaths",
     "assists",
     "gameEndedInEarlySurrender",
+    # Scoreboard fields read by external consumers of this collection
+    "champLevel",
+    "totalMinionsKilled",
+    "neutralMinionsKilled",
+    "goldEarned",
+    "totalDamageDealtToChampions",
+    "totalDamageTaken",
+    "damageDealtToTurrets",
+    "damageDealtToObjectives",
+    "visionScore",
+    "wardsPlaced",
+    "wardsKilled",
+    "detectorWardsPlaced",
+    "totalTimeSpentDead",
+    "timeCCingOthers",
+    "wasAfk",
 )
 
 _INFO_SUMMARY_FIELDS = (
@@ -29,13 +45,24 @@ _INFO_SUMMARY_FIELDS = (
 
 
 def _slim_match_data(match_data: dict) -> dict:
-    """Keep compact match summary fields needed for winrate, KDA, role, and champ pool stats."""
+    """Keep compact match summary fields needed for winrate, KDA, champ pool, and scoreboard stats."""
     info = match_data.get("info") or {}
     slim_info = {k: info[k] for k in _INFO_SUMMARY_FIELDS if k in info}
     slim_info["participants"] = [
         {k: p[k] for k in _PARTICIPANT_SUMMARY_FIELDS if k in p}
         for p in info.get("participants", [])
         if isinstance(p, dict)
+    ]
+    slim_info["teams"] = [
+        {
+            "teamId": t.get("teamId"),
+            "win": t.get("win"),
+            "objectives": {
+                name: {"kills": obj.get("kills", 0)}
+                for name, obj in (t.get("objectives") or {}).items()
+            },
+        }
+        for t in info.get("teams", [])
     ]
     return {
         "metadata": {"matchId": match_data["metadata"]["matchId"]},
@@ -44,13 +71,17 @@ def _slim_match_data(match_data: dict) -> dict:
 
 
 async def save_match(match_data: dict, tracked_puuids: list[str]) -> bool:
-    """Save a slim match summary globally to avoid duplicate processing. Returns True only if newly inserted."""
+    """
+    Save a slim match summary globally. Returns True while the match still needs announcing, so a
+    failure between saving and announcing can be retried.
+    """
     match_id = match_data["metadata"]["matchId"]
     doc = {
         **_slim_match_data(match_data),
         "tracked_puuids": list(tracked_puuids),
         "match_id": match_id,
         "created_at": datetime.now(timezone.utc),
+        "announce_pending": True,
     }
 
     result = await matches_collection.update_one(
@@ -58,7 +89,16 @@ async def save_match(match_data: dict, tracked_puuids: list[str]) -> bool:
         {"$setOnInsert": doc},
         upsert=True
     )
-    return result.upserted_id is not None
+    if result.upserted_id is not None:
+        return True
+    pending = await matches_collection.find_one({"_id": match_id, "announce_pending": True}, {"_id": 1})
+    return pending is not None
+
+
+async def mark_match_announced(match_id: str):
+    await matches_collection.update_one({"_id": match_id}, {"$unset": {"announce_pending": ""}})
+
+
 async def get_match(match_id: str):
     return await matches_collection.find_one({"_id": match_id})
 

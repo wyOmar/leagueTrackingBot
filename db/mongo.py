@@ -19,6 +19,7 @@ guilds_collection = db.guild_configs
 members_collection = db.guild_members
 matches_collection = db.matches
 verifications_collection = db.pending_verifications
+active_games_collection = db.active_games
 
 async def setup_indexes():
     """Create necessary DB indexes on bot startup."""
@@ -46,4 +47,6 @@ async def setup_indexes():
         verifications_collection.create_index("discord_id"),
         # TTL Index for pending verifications (expires after 600 seconds / 10 mins)
         verifications_collection.create_index("expires_at", expireAfterSeconds=0),
+        # Matches ACTIVE_GAME_TTL_SECONDS in cogs/matches.py
+        active_games_collection.create_index("added_at", expireAfterSeconds=3 * 60 * 60),
     )
