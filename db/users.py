@@ -81,12 +81,12 @@ async def remove_account(discord_id: int | str, puuid: str):
         {"$pull": {"accounts": {"puuid": puuid}}}
     )
 
-async def get_linked_puuids(puuids: list[str]) -> set[str]:
-    """Return which of these accounts are still linked to someone."""
+async def get_account_links(puuids: list[str]) -> set[tuple[str, str]]:
+    """Return the current `(discord_id, puuid)` links of the users who own these accounts."""
     docs = await users_collection.find(
         {"accounts.puuid": {"$in": puuids}}, {"accounts.puuid": 1}
     ).to_list(length=None)
-    return {acc["puuid"] for doc in docs for acc in doc["accounts"]} & set(puuids)
+    return {(doc["_id"], acc.get("puuid")) for doc in docs for acc in doc["accounts"]}
 
 async def delete_account(discord_id: int | str, puuid: str) -> tuple[bool, dict | None]:
     """

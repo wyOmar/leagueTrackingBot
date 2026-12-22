@@ -432,10 +432,11 @@ class Matches(commands.Cog):
             return visible
 
         async def _reload_visible(guild_id: int, tps: list[dict]) -> list[dict]:
-            """Respect accounts hidden or removed while a retry was waiting."""
-            linked = await users.get_linked_puuids([tp["puuid"] for tp in tps])
+            """Respect accounts hidden, removed or claimed by someone else while a retry was waiting."""
+            links = await users.get_account_links([tp["puuid"] for tp in tps])
+            tps = [tp for tp in tps if (str(tp["discord_id"]), tp["puuid"]) in links]
             settings_map = await db_members.get_settings_bulk([f"{guild_id}_{tp['discord_id']}" for tp in tps])
-            return _visible_in_guild(guild_id, [tp for tp in tps if tp["puuid"] in linked], settings_map)
+            return _visible_in_guild(guild_id, tps, settings_map)
 
         # Memoize rendered PNG bytes per unique visible (champion, role) tuple to avoid duplicate PIL work
         # while preserving per-guild visibility/privacy.

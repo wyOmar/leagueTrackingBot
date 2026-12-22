@@ -97,6 +97,11 @@ class DatabaseTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.ids("users_collection"), {"1"})
         self.assertEqual(await self.ids("members_collection"), {"10_1"})
 
+    async def test_account_links_name_the_current_owner(self):
+        await self.seed()
+        links = await users.get_account_links(["main", "friend", "unknown"])
+        self.assertEqual(links, {("1", "main"), ("1", "alt"), ("2", "friend")})
+
     async def test_cannot_delete_someone_elses_account(self):
         await self.seed()
         self.assertEqual(await users.delete_account(1, "friend"), (True, None))

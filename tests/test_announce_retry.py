@@ -12,7 +12,7 @@ def http_error(cls, status):
 
 
 class AnnounceRetryTest(unittest.IsolatedAsyncioTestCase):
-    async def announce(self, sends_by_guild, *, linked=("p",), settings=({},)):
+    async def announce(self, sends_by_guild, *, links=(("1", "p"),), settings=({},)):
         """Announce one match to several servers. Returns the send mocks and the retry waits."""
         channels = {gid: MagicMock(send=AsyncMock(side_effect=effects)) for gid, effects in sends_by_guild.items()}
         cog = matches.Matches.__new__(matches.Matches)
@@ -26,7 +26,7 @@ class AnnounceRetryTest(unittest.IsolatedAsyncioTestCase):
         configs = [{"_id": str(gid), "announcement_channel_id": gid} for gid in channels]
         with (
             patch.object(matches.db_members, "get_settings_bulk", AsyncMock(side_effect=[*settings, *[settings[-1]] * 9])),
-            patch.object(matches.users, "get_linked_puuids", AsyncMock(return_value=set(linked))),
+            patch.object(matches.users, "get_account_links", AsyncMock(return_value=set(links))),
             patch.object(matches.asyncio, "sleep", AsyncMock()) as sleep,
             self.assertLogs("MatchesCog", "WARNING"),
         ):
@@ -39,10 +39,10 @@ class AnnounceRetryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sends, {10: 1, 20: 3})
         self.assertEqual(waits, [10, 30])
 
-    async def test_account_hidden_or_removed_while_waiting_is_not_posted(self):
+    async def test_account_hidden_removed_or_claimed_while_waiting_is_not_posted(self):
         outage = http_error(discord.DiscordServerError, 503)
         hidden = {"10_1": {"account_visibility": {"p": False}}}
-        for change in ({"settings": ({}, hidden)}, {"linked": ()}):
+        for change in ({"settings": ({}, hidden)}, {"links": ()}, {"links": (("2", "p"),)}):
             with self.subTest(change):
                 sends, _ = await self.announce({10: [outage, None]}, **change)
                 self.assertEqual(sends, {10: 1})
