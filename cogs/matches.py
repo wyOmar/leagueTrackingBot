@@ -1,6 +1,7 @@
 import discord
 from discord.ext import commands, tasks
 import asyncio
+import aiohttp
 from collections import OrderedDict
 import io
 import logging
@@ -30,6 +31,10 @@ ACTIVE_GAME_TTL_SECONDS = 3 * 60 * 60  # Evict stale active_games entries after 
 DISAPPEARED_GRACE_SECONDS = 12 * 60    # Evict cancelled/custom games 12m after disappearing from Spectator
 MAX_ANNOUNCED_CACHE = 2000
 MIN_STREAK_DISPLAY = 3
+# Seconds between attempts, on top of discord.py's own quick retries
+ANNOUNCE_RETRY_DELAYS = (10, 30, 120)
+# Outages worth retrying. Others, such as missing permissions, would only fail again.
+TRANSIENT_SEND_ERRORS = (discord.DiscordServerError, aiohttp.ClientError, asyncio.TimeoutError, OSError)
 
 REVERSE_PLATFORM_MAP = {v: k for k, v in PLATFORM_MAP.items()}
 ROLE_EMOJI_MAP = {
@@ -433,45 +438,57 @@ class Matches(commands.Cog):
                     image_cache[key] = cached
                 return io.BytesIO(cached)
 
-        async def _announce_in_guild(guild_id: int, channel: discord.TextChannel, present_tps: list[dict]):
-            try:
-                visible_participants = []
-                for tp in present_tps:
-                    member_setting = member_settings_map.get(f"{guild_id}_{tp['discord_id']}")
-                    if member_setting:
-                        if not member_setting.get("enabled", True):
-                            continue
-                        if not (member_setting.get("account_visibility") or {}).get(tp["puuid"], True):
-                            continue
-                    visible_participants.append(tp)
+        async def _send_to_guild(guild_id: int, channel: discord.TextChannel, present_tps: list[dict]):
+            visible_participants = []
+            for tp in present_tps:
+                member_setting = member_settings_map.get(f"{guild_id}_{tp['discord_id']}")
+                if member_setting:
+                    if not member_setting.get("enabled", True):
+                        continue
+                    if not (member_setting.get("account_visibility") or {}).get(tp["puuid"], True):
+                        continue
+                visible_participants.append(tp)
 
-                if visible_participants:
-                    teams = {}
-                    for tp in visible_participants:
-                        team_id = tp["stats"].get("teamId")
-                        teams.setdefault(team_id, []).append(tp)
+            if visible_participants:
+                teams = {}
+                for tp in visible_participants:
+                    team_id = tp["stats"].get("teamId")
+                    teams.setdefault(team_id, []).append(tp)
 
-                    if len(teams) == 1:
-                        team_players = list(teams.values())[0]
-                        if len(team_players) == 1:
-                            await self.send_solo_announcement(
-                                channel, match_id, match_data, team_players[0], _get_cached_image
-                            )
-                        else:
-                            await self.send_grouped_announcement(
-                                channel, match_id, match_data, team_players, _get_cached_image
-                            )
-                    elif len(teams) == 2:
-                        team_a, team_b = list(teams.values())
-                        await self.send_showdown_announcement(
-                            channel, match_id, match_data, team_a, team_b, _get_cached_image
+                if len(teams) == 1:
+                    team_players = list(teams.values())[0]
+                    if len(team_players) == 1:
+                        await self.send_solo_announcement(
+                            channel, match_id, match_data, team_players[0], _get_cached_image
                         )
                     else:
                         await self.send_grouped_announcement(
-                            channel, match_id, match_data, visible_participants, _get_cached_image
+                            channel, match_id, match_data, team_players, _get_cached_image
                         )
-            except Exception as e:
-                logger.error(f"Failed to announce match {match_id} in guild {guild_id}: {e}")
+                elif len(teams) == 2:
+                    team_a, team_b = list(teams.values())
+                    await self.send_showdown_announcement(
+                        channel, match_id, match_data, team_a, team_b, _get_cached_image
+                    )
+                else:
+                    await self.send_grouped_announcement(
+                        channel, match_id, match_data, visible_participants, _get_cached_image
+                    )
+
+        async def _announce_in_guild(guild_id: int, channel: discord.TextChannel, present_tps: list[dict]):
+            for delay in (*ANNOUNCE_RETRY_DELAYS, None):
+                try:
+                    await _send_to_guild(guild_id, channel, present_tps)
+                    return
+                except TRANSIENT_SEND_ERRORS as e:
+                    if delay is None:
+                        logger.error(f"Gave up announcing match {match_id} in guild {guild_id}: {e!r}")
+                        return
+                    logger.warning(f"Retrying match {match_id} in guild {guild_id} in {delay}s: {e!r}")
+                    await asyncio.sleep(delay)
+                except Exception as e:
+                    logger.error(f"Failed to announce match {match_id} in guild {guild_id}: {e}")
+                    return
 
         await asyncio.gather(*(_announce_in_guild(gid, ch, tps) for gid, ch, tps in candidate_guilds))
 

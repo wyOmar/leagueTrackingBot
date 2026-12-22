@@ -7,3 +7,4 @@ venv/
 .venv/
 assets/champion/
 champion.json
+users_*.json

@@ -88,6 +88,16 @@ async def set_account_visibilities(guild_id: int, discord_id: int, visibility_ma
         "account_visibility": dict(visibility_map),
     }
 
+async def delete_account_visibility(discord_id: int | str, puuid: str):
+    """Delete an account's visibility setting in every server."""
+    await members_collection.update_many(
+        {"discord_id": str(discord_id)}, {"$unset": {f"account_visibility.{puuid}": ""}}
+    )
+
+async def delete_all_settings(discord_id: int | str):
+    """Delete a user's settings in every server."""
+    await members_collection.delete_many({"discord_id": str(discord_id)})
+
 async def remove_member(guild_id: int, discord_id: int):
     """Deletes a user's local server settings when they leave the guild."""
     doc_id = f"{guild_id}_{discord_id}"

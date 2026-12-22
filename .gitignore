@@ -18,6 +18,9 @@ env/
 assets/champion/
 champion.json
 
+# --- Database exports (contain user data) ---
+users_*.json
+
 # --- IDEs & OS ---
 .vscode/
 .idea/

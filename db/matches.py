@@ -99,6 +99,23 @@ async def mark_match_announced(match_id: str):
     await matches_collection.update_one({"_id": match_id}, {"$unset": {"announce_pending": ""}})
 
 
+async def forget_player(puuid: str):
+    """Delete matches saved only for this player, and remove their Riot ID from everyone else's."""
+    await matches_collection.delete_many({"tracked_puuids": [puuid]})
+    await matches_collection.update_many(
+        {"info.participants.puuid": puuid},
+        {
+            "$pull": {"tracked_puuids": puuid},
+            "$unset": {
+                "info.participants.$[player].puuid": "",
+                "info.participants.$[player].riotIdGameName": "",
+                "info.participants.$[player].riotIdTagline": "",
+            },
+        },
+        array_filters=[{"player.puuid": puuid}],
+    )
+
+
 async def get_match(match_id: str):
     return await matches_collection.find_one({"_id": match_id})
 

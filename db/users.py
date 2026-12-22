@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
-from pymongo import ReturnDocument, UpdateOne
+from pymongo import UpdateOne
+from db import matches, members
 from db.mongo import users_collection
 
 async def get_user(discord_id: str | int, projection: dict | None = None):
@@ -76,25 +77,28 @@ async def remove_account(discord_id: int | str, puuid: str):
         {"$pull": {"accounts": {"puuid": puuid}}}
     )
 
-async def remove_account_and_return(discord_id: int | str, puuid: str) -> tuple[bool, dict | None]:
+async def delete_account(discord_id: int | str, puuid: str) -> tuple[bool, dict | None]:
     """
-    Atomically remove an account by PUUID and return `(had_any_accounts, removed_account)`
-    in a single DB round-trip.
+    Unlink an account and delete the data saved for it. Returns `(had_any_accounts, removed_account)`.
+
+    Matches go first so a failure there can be retried. Visibility settings go last, because a hidden
+    account must never become visible while it is still linked.
     """
-    prev_doc = await users_collection.find_one_and_update(
-        {"_id": str(discord_id)},
-        {"$pull": {"accounts": {"puuid": puuid}}},
-        projection={
-            "accounts.puuid": 1,
-            "accounts.display": 1,
-            "accounts.game_name": 1,
-            "accounts.tag_line": 1,
-        },
-        return_document=ReturnDocument.BEFORE,
-    )
-    if not prev_doc or not prev_doc.get("accounts"):
+    user_id = str(discord_id)
+    user = await get_user(user_id, {"accounts": 1})
+    if not user or not user.get("accounts"):
         return False, None
-    target_acc = next((acc for acc in prev_doc["accounts"] if acc.get("puuid") == puuid), None)
+    target_acc = next((acc for acc in user["accounts"] if acc.get("puuid") == puuid), None)
+    if target_acc is None:
+        return True, None
+
+    await matches.forget_player(puuid)
+    await remove_account(user_id, puuid)
+    deleted = await users_collection.delete_one({"_id": user_id, "accounts": []})
+    if deleted.deleted_count:
+        await members.delete_all_settings(user_id)
+    else:
+        await members.delete_account_visibility(user_id, puuid)
     return True, target_acc
 
 async def update_account_name(discord_id: int | str, puuid: str, game_name: str, tag_line: str, display: str) -> bool:

@@ -438,7 +438,7 @@ class Linking(commands.Cog):
             await interaction.followup.send("❌ Could not find that Riot ID. Make sure it's spelled correctly and the region is right.", ephemeral=True)
 
 
-    @account_group.command(name="remove", description="Remove a linked League account")
+    @account_group.command(name="remove", description="Unlink a League account and delete its saved data")
     @app_commands.describe(account="Select the account to remove")
     async def remove(self, interaction: discord.Interaction, account: str):
         started = time.perf_counter()
@@ -446,7 +446,7 @@ class Linking(commands.Cog):
 
         (had_accounts, target_acc), deferred = await run_with_defer_fallback(
             interaction,
-            users.remove_account_and_return(interaction.user.id, account),
+            users.delete_account(interaction.user.id, account),
             ephemeral=True,
         )
 
@@ -470,7 +470,7 @@ class Linking(commands.Cog):
 
         embed = discord.Embed(
             title="Account Removed",
-            description=f"✅ Successfully removed **{_account_display(target_acc)}** from your linked accounts.",
+            description=f"✅ Successfully removed **{_account_display(target_acc)}** from your linked accounts and deleted its saved data.",
             color=discord.Color.green()
         )
         if deferred:

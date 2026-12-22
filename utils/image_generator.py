@@ -27,16 +27,21 @@ _ROLE_ICON_CACHE: dict[str, Image.Image | None] = {}
 
 def _get_champion_index() -> dict[str, Path]:
     global _CHAMPION_INDEX
-    if _CHAMPION_INDEX is None:
-        with _CACHE_LOCK:
-            if _CHAMPION_INDEX is None:
-                index: dict[str, Path] = {}
-                if CHAMPION_ASSETS_DIR.is_dir():
-                    for entry in CHAMPION_ASSETS_DIR.iterdir():
-                        if entry.is_file():
-                            index[entry.name.lower()] = entry
-                _CHAMPION_INDEX = index
-    return _CHAMPION_INDEX
+    with _CACHE_LOCK:
+        if _CHAMPION_INDEX is None:
+            _CHAMPION_INDEX = {}
+            if CHAMPION_ASSETS_DIR.is_dir():
+                for entry in CHAMPION_ASSETS_DIR.iterdir():
+                    if entry.is_file():
+                        _CHAMPION_INDEX[entry.name.lower()] = entry
+        return _CHAMPION_INDEX
+
+
+def reload_champion_index():
+    """Pick up icons downloaded since the index was built."""
+    global _CHAMPION_INDEX
+    with _CACHE_LOCK:
+        _CHAMPION_INDEX = None
 
 
 def _find_champion_asset(champion_name: str | None) -> Path | None:
