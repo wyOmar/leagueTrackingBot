@@ -3,8 +3,8 @@
 A free Discord bot that tracks your server's League of Legends games.
 
 - **Live dashboard:** see who is in a game right now
-- **Match results:** a scoreboard is posted when a ranked game ends, with LP gained or lost
-- **Leaderboard:** compare everyone's rank with `/leaderboard`
+- **Match results:** results are posted when a ranked game ends, with LP changes for Solo/Duo
+- **Leaderboard:** compare everyone's Solo/Duo rank with `/leaderboard`
 
 ### [➕ Add FeedWatch to your server](https://discord.com/oauth2/authorize?client_id=1360286328616390806)
 
@@ -25,21 +25,21 @@ Linked accounts are visible by default in every server the player shares with Fe
 | `/account link` | Link a League account |
 | `/account remove` | Unlink an account and delete its saved data |
 | `/accounts` | See your accounts and choose what this server can see |
-| `/leaderboard` | Show the server's rank leaderboard |
+| `/leaderboard` | Show the server's Solo/Duo leaderboard |
 | `/admin` | Choose channels and which queues get match results: Solo/Duo, Flex or Clash (needs **Manage Server**) |
 
 ## Self-hosting
 
 You only need this if you want to run your own copy. You will need:
 
-- [Git](https://git-scm.com/downloads) and [Docker](https://docs.docker.com/get-started/get-docker/)
-- A MongoDB database. A free [MongoDB Atlas](https://www.mongodb.com/atlas) cluster works. Add your server's IP address to its access list.
-- A [Riot API key](https://developer.riotgames.com/). The development key expires every 24 hours, so register a personal project for one that lasts.
+- [Git](https://git-scm.com/downloads) and [Docker](https://docs.docker.com/get-started/get-docker/), or Python 3.11+ if you [don't want Docker](#run-it-without-docker)
+- A MongoDB database. A free [MongoDB Atlas](https://www.mongodb.com/atlas) cluster works. Add the public IP address of the computer running the bot to its **Network Access** list.
+- A [Riot API key](https://developer.riotgames.com/). The development key expires every 24 hours, so only use it for testing. Register a personal project for a lasting key before players link accounts, because accounts linked with one project's key don't work with another's.
 
 ### 1. Create your Discord bot
 
 1. Create an application in the [Discord Developer Portal](https://discord.com/developers/applications).
-2. On the **Bot** page, copy the token and turn on **Server Members Intent**. The bot will not start without it.
+2. On the **Bot** page, click **Reset Token** and copy the token. Then turn on **Server Members Intent** and save. The bot will not start without it.
 3. Copy the **Application ID** from the **General Information** page. Put it in this link, then open the link to invite your bot:
 
 ```text
@@ -56,6 +56,8 @@ cp .env.example .env
 
 Open `.env` and fill in `DISCORD_TOKEN`, `RIOT_API_KEY` and `MONGO_URI`. Leave the rest as is.
 
+For Atlas, `MONGO_URI` is the connection string shown under **Connect → Drivers**. Replace `<db_password>` with your database user's password. A password with only letters and numbers avoids formatting problems.
+
 ### 3. Start it
 
 ```bash
@@ -63,7 +65,11 @@ docker compose up -d --build
 docker compose logs -f
 ```
 
-When the logs say `Logged in as`, run `/admin` in your server. If the commands don't show up, restart Discord.
+When the logs say `Logged in as`, press `Ctrl+C` to close them (the bot keeps running) and run `/admin` in your server. If the commands don't show up, restart Discord.
+
+If the logs keep repeating an error, check the values in `.env` and the **Server Members Intent**.
+
+After any change to `.env`, run `docker compose up -d` again. If `/account link` can't find a Riot ID you know is right, your Riot key has probably expired.
 
 To update later:
 
@@ -72,10 +78,9 @@ git pull
 docker compose up -d --build
 ```
 
-<details>
-<summary>Run it without Docker</summary>
+### Run it without Docker
 
-You need Python 3.11 or newer. After filling in `.env`:
+With Python 3.11 or newer, do steps 1 and 2, then:
 
 ```bash
 python3 -m venv .venv
@@ -85,15 +90,13 @@ python scripts/update_assets.py
 python main.py
 ```
 
-</details>
-
 <details>
 <summary>Optional: champion and rank icons in messages</summary>
 
-Without these, the bot shows names as text. To use icons, upload them on your application's **Emojis** page in the Developer Portal. The names must match:
+Without these, the bot shows champions and ranks as text. To use icons, upload them on your application's **Emojis** page in the Developer Portal, then restart the bot (`docker compose restart`). The names must match:
 
-- **Champions:** the file names in `assets/champion/`, such as `Ahri` (run `scripts/update_assets.py` to download them)
-- **Ranks:** `Iron`, `Bronze`, `Silver`, `Gold` and so on
+- **Champions:** the champion file names, such as `Ahri`. With Docker, copy the images out with `docker compose cp league-bot:/app/assets/champion ./champion-icons`. Without Docker, they are in `assets/champion/`.
+- **Ranks:** `Iron`, `Bronze`, `Silver`, `Gold`, `Platinum`, `Emerald`, `Diamond`, `Master`, `Grandmaster`, `Challenger`. You need to supply these images.
 - **Roles:** the file names in `assets/icons/`, such as `Top_icon`
 
 </details>
