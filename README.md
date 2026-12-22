@@ -1,85 +1,105 @@
+# FeedWatch
 
+A free Discord bot that tracks your server's League of Legends games.
 
-# 🚀 Installation & Setup
+- **Live dashboard:** see who is in a game right now
+- **Match results:** a scoreboard is posted when a ranked game ends, with LP gained or lost
+- **Leaderboard:** compare everyone's rank with `/leaderboard`
 
-Welcome to the League Tracker (FeedWatch) Bot! 
+### [➕ Add FeedWatch to your server](https://discord.com/oauth2/authorize?client_id=1360286328616390806)
 
-FeedWatch isn't endorsed by Riot Games and doesn't reflect the views or opinions of Riot Games or anyone officially involved in producing or managing Riot Games properties. Riot Games, and all associated properties are trademarks or registered trademarks of Riot Games, Inc.
+Need help? [Join the support server](https://discord.gg/ghyTQPPqEP).
 
-https://discord.com/invite/ghyTQPPqEP
+## Getting started
 
-## Prerequisites
-* **Python 3.11+**
-* **MongoDB** (A free MongoDB Atlas cluster works perfectly)
-* **Discord Bot Token** (from the Discord Developer Portal)
-* **Riot Games API Key** (from the Riot Developer Portal)
+1. **[Add the bot](https://discord.com/oauth2/authorize?client_id=1360286328616390806)** to your server. You need the **Manage Server** permission.
+2. **Run `/admin`** and click **Create Channels For Me**, or pick channels you already have.
+3. **Each player runs `/account link`** with their Riot ID (like `Name#TAG`) and region. The bot asks them to change their profile icon briefly to prove they own the account. It never asks for a password.
 
----
+Linked accounts are visible by default in every server the player shares with FeedWatch. Players can hide them in a server with `/accounts`.
 
-## Step-by-Step Setup
+## Commands
 
-### 1. Clone & Install Dependencies
-Clone the repository to your local machine or server, then install the required Python packages.
+| Command | What it does |
+| --- | --- |
+| `/account link` | Link a League account |
+| `/account remove` | Unlink an account and delete its saved data |
+| `/accounts` | See your accounts and choose what this server can see |
+| `/leaderboard` | Show the server's rank leaderboard |
+| `/admin` | Choose channels and which queues get match results: Solo/Duo, Flex or Clash (needs **Manage Server**) |
 
-```bash
-git clone [https://github.com/wyOmar/leagueTrackingBot.git](https://github.com/wyOmar/leagueTrackingBot.git)
-cd leagueTrackingBot
-pip install -r requirements.txt
-```
+## Self-hosting
 
-### 2. Configure Environment Variables
-Create a `.env` file in the root directory (you can copy `.env.example`) and fill in your credentials:
+You only need this if you want to run your own copy. You will need:
 
-```env
-DISCORD_TOKEN=your_discord_bot_token
-RIOT_API_KEY=your_riot_api_key
-MONGO_URI=your_mongodb_connection_string
-MONGO_DB_NAME=league_tracker
-LOG_LEVEL=INFO
-```
+- [Git](https://git-scm.com/downloads) and [Docker](https://docs.docker.com/get-started/get-docker/)
+- A MongoDB database. A free [MongoDB Atlas](https://www.mongodb.com/atlas) cluster works. Add your server's IP address to its access list.
+- A [Riot API key](https://developer.riotgames.com/). The development key expires every 24 hours, so register a personal project for one that lasts.
 
-### 3. Fetch Game Assets (Required)
-Run the included update script to securely fetch the latest patch data and champion images from Riot's DataDragon CDN. 
+### 1. Create your Discord bot
 
-```bash
-python scripts/update_assets.py
-```
-*Note: This will automatically build an `assets/champion/` directory, populate it with `.png` files, and drop the latest `champion.json` into your root folder.*
-
-### 4. Discord Developer Portal & Invite Setup
-Before inviting the bot, you need to configure a few things in the Discord Developer Portal so it has the right permissions to auto-create dashboard channels and read server member lists.
-
-1. Go to the [Discord Developer Portal](https://discord.com/developers/applications) and select your application.
-2. Go to the **Bot** tab, scroll down to **Privileged Gateway Intents**, and toggle on the **Server Members Intent**. *(Note: You can leave Presence and Message Content turned OFF, as this bot relies entirely on slash commands!)*
-3. Go to the **Installation** tab.
-4. Check the `bot` and `applications.commands` scopes.
-5. Under **Bot Permissions**, check the following:
-   - Manage Roles
-   - Manage Channels
-   - Send Messages
-   - Embed Links
-   - Attach Files
-   - Read Message History
-   - Use External Emojis
-6. Copy the generated URL at the bottom and use it to invite the bot to your server.
-
-### 5. Cache Assets Locally (.gitignore)
-If you plan to fork this repository or push your own changes, you must ensure Riot's assets are not committed to your version control. 
-
-Open the `.gitignore` file in the root directory and verify these lines are present:
+1. Create an application in the [Discord Developer Portal](https://discord.com/developers/applications).
+2. On the **Bot** page, copy the token and turn on **Server Members Intent**. The bot will not start without it.
+3. Copy the **Application ID** from the **General Information** page. Put it in this link, then open the link to invite your bot:
 
 ```text
-# Ignore downloaded Riot assets to prevent DMCA issues
-assets/champion/
-champion.json
+https://discord.com/oauth2/authorize?client_id=YOUR_APPLICATION_ID&scope=bot+applications.commands&permissions=268815376
 ```
-This ensures your downloaded images act as a local cache on your server and will never be tracked by Git.
 
-### 6. Start the Bot
-Once your assets are downloaded, your `.env` is configured, and the bot is in your server, you are ready to start tracking!
+### 2. Add your keys
 
 ```bash
+git clone https://github.com/wyOmar/leagueTrackingBot.git
+cd leagueTrackingBot
+cp .env.example .env
+```
+
+Open `.env` and fill in `DISCORD_TOKEN`, `RIOT_API_KEY` and `MONGO_URI`. Leave the rest as is.
+
+### 3. Start it
+
+```bash
+docker compose up -d --build
+docker compose logs -f
+```
+
+When the logs say `Logged in as`, run `/admin` in your server. If the commands don't show up, restart Discord.
+
+To update later:
+
+```bash
+git pull
+docker compose up -d --build
+```
+
+<details>
+<summary>Run it without Docker</summary>
+
+You need Python 3.11 or newer. After filling in `.env`:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate  # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+python scripts/update_assets.py
 python main.py
 ```
 
-> **A Quick Note on Slash Commands:** > When running the bot for the very first time, Discord can take up to an hour to register global slash commands across all servers. If you are actively developing and want your commands to update instantly, check out the "DEVELOPMENT SYNC" comments inside `bot.py` to sync directly to your personal test server!
+</details>
+
+<details>
+<summary>Optional: champion and rank icons in messages</summary>
+
+Without these, the bot shows names as text. To use icons, upload them on your application's **Emojis** page in the Developer Portal. The names must match:
+
+- **Champions:** the file names in `assets/champion/`, such as `Ahri` (run `scripts/update_assets.py` to download them)
+- **Ranks:** `Iron`, `Bronze`, `Silver`, `Gold` and so on
+- **Roles:** the file names in `assets/icons/`, such as `Top_icon`
+
+</details>
+
+## Legal
+
+[Privacy Policy](docs/PRIVACY_POLICY.md) · [Terms of Service](docs/TERMS_OF_SERVICE.md) · [MIT License](LICENSE)
+
+FeedWatch isn't endorsed by Riot Games and doesn't reflect the views or opinions of Riot Games or anyone officially involved in producing or managing Riot Games properties. Riot Games, and all associated properties are trademarks or registered trademarks of Riot Games, Inc.
