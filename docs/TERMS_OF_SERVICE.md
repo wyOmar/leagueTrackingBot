@@ -1,11 +1,11 @@
 # Terms of Service
 
-**Last Updated:** April 2026
+**Last Updated:** December 2026
 
 Welcome to FeedWatch! By inviting the FeedWatch Discord Bot ("the Bot") to your Discord server or utilizing its commands, you agree to be bound by these Terms of Service. If you do not agree to these terms, please do not use the Bot.
 
 ## 1. Description of Service
-FeedWatch is a 100% free, multi-tenant Discord bot that connects to the Riot Games API to track League of Legends matches, provide live dashboards, and announce post-match statistics for opted-in players. 
+FeedWatch is a 100% free, multi-tenant Discord bot that connects to the Riot Games API to track League of Legends matches, provide live dashboards, and announce post-match statistics for players who link an account. 
 
 ## 2. Age Requirements
 To use this Bot, you must meet the minimum age requirements of both Discord and Riot Games. You must be at least 13 years of age (or the minimum age of digital consent in your country) to link an account or use our services.

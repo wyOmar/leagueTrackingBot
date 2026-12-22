@@ -13,6 +13,8 @@ from utils.riot_client import riot_client, StreamerModeException
 from db.mongo import users_collection, guilds_collection
 from config import QUEUE_ID_MAP, PLATFORM_MAP
 from utils.helpers import get_rank_value, format_rank_string
+from utils.image_generator import reload_champion_index
+from scripts.update_assets import update_champions
 
 logger = logging.getLogger("DashboardCog")
 
@@ -28,9 +30,21 @@ class Dashboard(commands.Cog):
         self.champion_data = self.load_champion_data()
         
         self.spectator_poll.start()
+        self.refresh_champions.start()
 
     def cog_unload(self):
         self.spectator_poll.cancel()
+        self.refresh_champions.cancel()
+
+    @tasks.loop(hours=24)
+    async def refresh_champions(self):
+        """Fetch names and icons of champions released since the image was built."""
+        try:
+            await update_champions()
+        except Exception as e:
+            logger.warning(f"Could not refresh champion data; will retry tomorrow: {e}")
+        self.champion_data = self.load_champion_data() or self.champion_data
+        reload_champion_index()
 
     def load_champion_data(self):
         try:
