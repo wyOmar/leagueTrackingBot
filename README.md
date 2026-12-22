@@ -34,7 +34,7 @@ You only need this if you want to run your own copy. You will need:
 
 - [Git](https://git-scm.com/downloads) and [Docker](https://docs.docker.com/get-started/get-docker/), or Python 3.11+ if you [don't want Docker](#run-it-without-docker)
 - A MongoDB database. A free [MongoDB Atlas](https://www.mongodb.com/atlas) cluster works. Add the public IP address of the computer running the bot to its **Network Access** list.
-- A [Riot API key](https://developer.riotgames.com/). The development key expires every 24 hours, so only use it for testing. Register a personal project for a lasting key before players link accounts, because accounts linked with one project's key don't work with another's.
+- A [Riot API key](https://developer.riotgames.com/). The development key expires every 24 hours, so only use it for testing. For a lasting key, register a personal project (small private servers) or a production one (public bots). Do this before players link accounts, because accounts linked with one project's key don't work with another's.
 
 ### 1. Create your Discord bot
 
@@ -67,9 +67,9 @@ docker compose logs -f
 
 When the logs say `Logged in as`, press `Ctrl+C` to close them (the bot keeps running) and run `/admin` in your server. If the commands don't show up, restart Discord.
 
-If the logs keep repeating an error, check the values in `.env` and the **Server Members Intent**.
+If the logs keep repeating an error, check the values in `.env`, the **Server Members Intent** and, for Atlas, the **Network Access** list.
 
-After any change to `.env`, run `docker compose up -d` again. If `/account link` can't find a Riot ID you know is right, your Riot key has probably expired.
+After any change to `.env`, run `docker compose up -d` again. If `/account link` can't find a Riot ID you know is right, your Riot key has probably expired. Put a new one in `.env` and run that command.
 
 To update later:
 
