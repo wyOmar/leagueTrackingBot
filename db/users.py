@@ -1,7 +1,11 @@
+import logging
 from datetime import datetime, timezone
 from pymongo import UpdateOne
+from pymongo.errors import PyMongoError
 from db import matches, members
 from db.mongo import users_collection
+
+logger = logging.getLogger("Users")
 
 async def get_user(discord_id: str | int, projection: dict | None = None):
     return await users_collection.find_one({"_id": str(discord_id)}, projection)
@@ -77,12 +81,19 @@ async def remove_account(discord_id: int | str, puuid: str):
         {"$pull": {"accounts": {"puuid": puuid}}}
     )
 
+async def get_linked_puuids(puuids: list[str]) -> set[str]:
+    """Return which of these accounts are still linked to someone."""
+    docs = await users_collection.find(
+        {"accounts.puuid": {"$in": puuids}}, {"accounts.puuid": 1}
+    ).to_list(length=None)
+    return {acc["puuid"] for doc in docs for acc in doc["accounts"]} & set(puuids)
+
 async def delete_account(discord_id: int | str, puuid: str) -> tuple[bool, dict | None]:
     """
     Unlink an account and delete the data saved for it. Returns `(had_any_accounts, removed_account)`.
 
-    Matches go first so a failure there can be retried. Visibility settings go last, because a hidden
-    account must never become visible while it is still linked.
+    Matches go first so the user can retry a failure there. Settings go last, because a hidden account
+    must never become visible while it is still linked. `unlinked_puuids` records what is left to clean.
     """
     user_id = str(discord_id)
     user = await get_user(user_id, {"accounts": 1})
@@ -93,13 +104,36 @@ async def delete_account(discord_id: int | str, puuid: str) -> tuple[bool, dict 
         return True, None
 
     await matches.forget_player(puuid)
-    await remove_account(user_id, puuid)
-    deleted = await users_collection.delete_one({"_id": user_id, "accounts": []})
-    if deleted.deleted_count:
-        await members.delete_all_settings(user_id)
-    else:
-        await members.delete_account_visibility(user_id, puuid)
+    await users_collection.update_one(
+        {"_id": user_id},
+        {"$pull": {"accounts": {"puuid": puuid}}, "$addToSet": {"unlinked_puuids": puuid}},
+    )
+    try:
+        await _finish_deletion(user_id)
+    except PyMongoError as e:
+        logger.warning(f"Could not delete settings for {user_id}; will retry within 12 hours: {e}")
     return True, target_acc
+
+async def finish_pending_deletions():
+    """Finish deletions that a database error or restart interrupted."""
+    docs = await users_collection.find({"unlinked_puuids.0": {"$exists": True}}, {"_id": 1}).to_list(length=None)
+    for doc in docs:
+        await _finish_deletion(doc["_id"])
+
+async def _finish_deletion(user_id: str):
+    user = await get_user(user_id, {"accounts.puuid": 1, "unlinked_puuids": 1})
+    if not user:
+        return
+    if not user.get("accounts"):
+        await members.delete_all_settings(user_id)
+        await users_collection.delete_one({"_id": user_id, "accounts": []})
+        return
+    linked = {acc.get("puuid") for acc in user["accounts"]}
+    unlinked = user.get("unlinked_puuids", [])
+    for puuid in unlinked:
+        if puuid not in linked:  # Linked again since: keep its current settings
+            await members.delete_account_visibility(user_id, puuid)
+    await users_collection.update_one({"_id": user_id}, {"$pull": {"unlinked_puuids": {"$in": unlinked}}})
 
 async def update_account_name(discord_id: int | str, puuid: str, game_name: str, tag_line: str, display: str) -> bool:
     """Updates the Riot ID (Name#Tag) for a specific linked account if changed."""

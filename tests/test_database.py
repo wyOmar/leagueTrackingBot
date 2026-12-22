@@ -1,9 +1,10 @@
 """Runs against a real MongoDB. Set TEST_MONGO_URI to a throwaway server."""
 import os
 import unittest
-import unittest.mock
+from unittest.mock import AsyncMock, patch
 
 from motor.motor_asyncio import AsyncIOMotorClient
+from pymongo.errors import PyMongoError
 
 import tests  # noqa: F401
 from db import matches, members, users
@@ -38,7 +39,7 @@ class DatabaseTest(unittest.IsolatedAsyncioTestCase):
             (users, "users_collection"),
         ):
             collection = self.db[name]
-            patcher = unittest.mock.patch.object(module, name, collection)
+            patcher = patch.object(module, name, collection)
             patcher.start()
             self.addCleanup(patcher.stop)
 
@@ -77,6 +78,24 @@ class DatabaseTest(unittest.IsolatedAsyncioTestCase):
         await users.delete_account(1, "alt")
         self.assertEqual(await self.ids("users_collection"), {"2"})
         self.assertEqual(await self.ids("members_collection"), {"10_2"})
+
+    async def test_interrupted_deletion_is_finished_later(self):
+        await self.seed()
+        broken = AsyncMock(side_effect=PyMongoError("down"))
+        with (
+            patch.object(members, "delete_account_visibility", broken),
+            patch.object(members, "delete_all_settings", broken),
+            self.assertLogs("Users", "WARNING"),
+        ):
+            await users.delete_account(1, "main")
+            await users.delete_account(2, "friend")
+        self.assertIn("10_2", await self.ids("members_collection"))
+
+        await users.finish_pending_deletions()
+        self.assertEqual((await members.get_settings(10, 1))["account_visibility"], {"alt": False})
+        self.assertEqual((await users.get_user(1))["unlinked_puuids"], [])
+        self.assertEqual(await self.ids("users_collection"), {"1"})
+        self.assertEqual(await self.ids("members_collection"), {"10_1"})
 
     async def test_cannot_delete_someone_elses_account(self):
         await self.seed()

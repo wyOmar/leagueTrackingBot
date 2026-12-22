@@ -419,6 +419,24 @@ class Matches(commands.Cog):
 
         member_settings_map = await db_members.get_settings_bulk(member_doc_ids)
 
+        def _visible_in_guild(guild_id: int, tps: list[dict], settings_map: dict[str, dict]) -> list[dict]:
+            visible = []
+            for tp in tps:
+                member_setting = settings_map.get(f"{guild_id}_{tp['discord_id']}")
+                if member_setting:
+                    if not member_setting.get("enabled", True):
+                        continue
+                    if not (member_setting.get("account_visibility") or {}).get(tp["puuid"], True):
+                        continue
+                visible.append(tp)
+            return visible
+
+        async def _reload_visible(guild_id: int, tps: list[dict]) -> list[dict]:
+            """Respect accounts hidden or removed while a retry was waiting."""
+            linked = await users.get_linked_puuids([tp["puuid"] for tp in tps])
+            settings_map = await db_members.get_settings_bulk([f"{guild_id}_{tp['discord_id']}" for tp in tps])
+            return _visible_in_guild(guild_id, [tp for tp in tps if tp["puuid"] in linked], settings_map)
+
         # Memoize rendered PNG bytes per unique visible (champion, role) tuple to avoid duplicate PIL work
         # while preserving per-guild visibility/privacy.
         image_cache: dict[tuple[tuple[str, str], ...], bytes] = {}
@@ -438,17 +456,7 @@ class Matches(commands.Cog):
                     image_cache[key] = cached
                 return io.BytesIO(cached)
 
-        async def _send_to_guild(guild_id: int, channel: discord.TextChannel, present_tps: list[dict]):
-            visible_participants = []
-            for tp in present_tps:
-                member_setting = member_settings_map.get(f"{guild_id}_{tp['discord_id']}")
-                if member_setting:
-                    if not member_setting.get("enabled", True):
-                        continue
-                    if not (member_setting.get("account_visibility") or {}).get(tp["puuid"], True):
-                        continue
-                visible_participants.append(tp)
-
+        async def _send_to_guild(channel: discord.TextChannel, visible_participants: list[dict]):
             if visible_participants:
                 teams = {}
                 for tp in visible_participants:
@@ -476,18 +484,25 @@ class Matches(commands.Cog):
                     )
 
         async def _announce_in_guild(guild_id: int, channel: discord.TextChannel, present_tps: list[dict]):
+            visible_tps = _visible_in_guild(guild_id, present_tps, member_settings_map)
             for delay in (*ANNOUNCE_RETRY_DELAYS, None):
                 try:
-                    await _send_to_guild(guild_id, channel, present_tps)
+                    await _send_to_guild(channel, visible_tps)
                     return
                 except TRANSIENT_SEND_ERRORS as e:
                     if delay is None:
                         logger.error(f"Gave up announcing match {match_id} in guild {guild_id}: {e!r}")
                         return
                     logger.warning(f"Retrying match {match_id} in guild {guild_id} in {delay}s: {e!r}")
-                    await asyncio.sleep(delay)
                 except Exception as e:
                     logger.error(f"Failed to announce match {match_id} in guild {guild_id}: {e}")
+                    return
+
+                await asyncio.sleep(delay)
+                try:
+                    visible_tps = await _reload_visible(guild_id, visible_tps)
+                except Exception as e:
+                    logger.error(f"Dropped match {match_id} in guild {guild_id}; could not recheck visibility: {e}")
                     return
 
         await asyncio.gather(*(_announce_in_guild(gid, ch, tps) for gid, ch, tps in candidate_guilds))

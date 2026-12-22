@@ -10,6 +10,11 @@ on:
 permissions:
   contents: read
 
+# Covers the checks too, so an older merge can't deploy over a newer one. PRs stay out of that queue.
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && github.ref || 'deploy' }}
+  cancel-in-progress: false
+
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -38,9 +43,6 @@ jobs:
   deploy:
     needs: check
     if: github.ref == 'refs/heads/main'
-    concurrency:
-      group: deploy
-      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:

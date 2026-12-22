@@ -26,6 +26,11 @@ class Leaderboard(commands.Cog):
     async def update_leaderboard(self):
         """Update user ranks and LP in the database."""
         try:
+            await users.finish_pending_deletions()
+        except Exception:
+            logger.exception("Could not finish pending account deletions; will retry next cycle.")
+
+        try:
             # Materialize snapshot before Riot I/O so MongoDB cursor cannot time out
             all_users = await users_collection.find(
                 {"accounts.0": {"$exists": True}},
